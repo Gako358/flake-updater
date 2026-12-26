@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod conditions;
 mod fullscreen;
 mod notify;
 mod session;
@@ -8,6 +9,7 @@ use std::path::PathBuf;
 
 use chrono::{Local, TimeZone};
 
+pub use conditions::conditions;
 pub use fullscreen::fullscreen;
 pub use notify::Notifier;
 pub use session::{
