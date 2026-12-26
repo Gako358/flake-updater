@@ -201,6 +201,16 @@ nixosTest {
 
       with subtest("a root-owned /etc/nixos is read without a git ownership error"):
           machine.succeed("test -d /etc/nixos/.git")
+          # The daemon scans for a folder on its own right after it starts
+          # (phase "setup", setup.busy true); Choose is refused while that
+          # runs, so wait for setup's own busy field before calling it.
+          machine.wait_until_succeeds(
+              # "." stands for the quote between the key and the colon, so
+              # no shell-quoting of literal `"` through `su -c '...'` is
+              # needed.
+              run_as("alice", "flake-updater status --json | grep -q busy.:false"),
+              timeout=180,
+          )
           status, output = machine.execute(
               run_as(
                   "alice",
@@ -210,9 +220,17 @@ nixosTest {
               )
           )
           assert status == 0, output
+          # Choose only starts the read; "setup" stays set (not null) while
+          # it runs and until it is picked again. A single JSON line can
+          # never contain "belongs to another user" before the read even
+          # starts, so that check alone would pass instantly and prove
+          # nothing: wait for the read to actually finish first.
           machine.wait_until_succeeds(
-              run_as("alice", 'flake-updater status --json | grep -qv "belongs to another user"')
+              run_as("alice", "flake-updater status --json | grep -q setup.:null"),
+              timeout=180,
           )
+          status_json = machine.succeed(run_as("alice", "flake-updater status --json"))
+          assert "belongs to another user" not in status_json, status_json
 
       with subtest("the helper rejects an unauthorized caller"):
           op = uuid.uuid4().hex
@@ -332,6 +350,13 @@ nixosTest {
           machine.start()
           machine.wait_for_unit("multi-user.target")
           machine.wait_for_unit("flake-updater-vm-fixture.service")
+          # alice's user session (and its runtime directory, needed by
+          # `su - alice` below) comes up through linger, not a login, and
+          # is not guaranteed to be ready the moment multi-user.target is,
+          # same as right after the first boot above.
+          machine.wait_until_succeeds(
+              run_as("alice", "systemctl --user is-active flake-updater.service"), timeout=30
+          )
 
           machine.succeed("test -f /var/lib/flake-updater/rollback.json")
 

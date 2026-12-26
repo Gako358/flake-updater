@@ -811,7 +811,27 @@ async fn run_daemon() -> ExitCode {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
 
+    let boot_id = read_boot_id();
+    let mut ui = resolve_current_ui(&session, &shared.config).await;
     let mut conditions = flake_updater_desktop::conditions().await;
+
+    // Computed, but neither saved nor dispatched, before the bus name is
+    // claimed below: a client must never observe a status from before
+    // this event, and a daemon that fails to claim the name must exit
+    // without touching the state file or running any effect.
+    let started_ctx = build_context(&state, &shared.config, &boot_id, ui);
+    let started_effects = match flake_updater_engine::step(&mut state, Event::Started, &started_ctx)
+    {
+        Ok(effects) => effects,
+        Err(error) => {
+            eprintln!("flake-updater: Started was rejected: {error}");
+            Vec::new()
+        }
+    };
+    let restart = started_effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::RestartDaemon));
+
     let initial_info = status_info(&shared.config, &state, &shared.paths, conditions);
     let initial_text = serde_json::to_string(&flake_updater_view::status(&state, &initial_info))
         .unwrap_or_default();
@@ -835,32 +855,25 @@ async fn run_daemon() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let boot_id = read_boot_id();
+    if let Err(error) = store::save(&path, &state) {
+        eprintln!("flake-updater: failed to save state: {error}");
+    }
+    for effect in started_effects {
+        runner::dispatch(
+            effect,
+            Arc::clone(&shared),
+            snapshot_of(&state),
+            started_ctx.clone(),
+            events_tx.clone(),
+        );
+    }
+    if restart {
+        return ExitCode::SUCCESS;
+    }
+
     let started = Instant::now();
     let mut limiter = service::SignalLimiter::new();
     let mut last_phase = state.phase;
-    let mut ui = resolve_current_ui(&session, &shared.config).await;
-
-    let started_ctx = build_context(&state, &shared.config, &boot_id, ui);
-    match process_event(
-        &mut state,
-        Event::Started,
-        &started_ctx,
-        &path,
-        &shared,
-        &events_tx,
-        &status_tx,
-        &mut limiter,
-        &mut last_phase,
-        started,
-        conditions,
-    )
-    .await
-    {
-        Ok(Outcome::Restart) => return ExitCode::SUCCESS,
-        Ok(Outcome::Continue) => {}
-        Err(error) => eprintln!("flake-updater: Started was rejected: {error}"),
-    }
 
     loop {
         let tick_delay = if state.popup == Popup::Held {

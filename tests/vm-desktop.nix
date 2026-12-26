@@ -254,10 +254,16 @@ nixosTest {
                 "journalctl -u display-manager.service --no-pager -n 100 2>&1"
             )
             assert False, output + "\n---\n" + journal
+        # wait_for_unit(unit, user) does not retry a missing user bus; wait
+        # for its socket first.
+        machine.wait_until_succeeds("test -S /run/user/1000/bus", timeout=60)
         machine.wait_for_unit("default.target", "alice", timeout=120)
       ''
     else
       ''
+        # wait_for_unit(unit, user) does not retry a missing user bus; wait
+        # for its socket first.
+        machine.wait_until_succeeds("test -S /run/user/1000/bus", timeout=60)
         machine.wait_for_unit("default.target", "alice")
       ''
   )
@@ -435,6 +441,11 @@ nixosTest {
     import time
     import json
 
+    # The compositor may not have created its instance directory and IPC
+    # socket yet this early, before the window subtest's own waits.
+    machine.wait_until_succeeds(
+        "test -n \"$(ls -A /run/user/1000/hypr 2>/dev/null)\"", timeout=60
+    )
     sig = machine.succeed("ls /run/user/1000/hypr").strip().splitlines()[0]
 
     def hyprctl(cmd):
@@ -459,6 +470,9 @@ nixosTest {
         )
         assert False, f"{panel_windows()}\n{panel_status()}\n{panel_log}"
 
+    # The socket directory can exist slightly before hyprctl can actually
+    # connect to it and report a monitor.
+    machine.wait_until_succeeds(hyprctl("-j monitors") + ' | grep -q "id.:"', timeout=60)
     monitor = json.loads(machine.succeed(hyprctl("-j monitors")))[0]
 
     def pointer(events):
@@ -524,6 +538,20 @@ nixosTest {
         machine.succeed(run_as("alice", "flake-updater show"))
         wait_for_panel(1)
         machine.screenshot("panel-idle")
+
+        # `reserved` is all zeros until Hyprland actually draws its bar;
+        # wait for two consecutive reads to agree instead of trusting the
+        # first one taken right after startup.
+        previous_reserved = None
+        for _ in range(30):
+            monitor = json.loads(machine.succeed(hyprctl("-j monitors")))[0]
+            if monitor["reserved"] == previous_reserved:
+                break
+            previous_reserved = monitor["reserved"]
+            time.sleep(1)
+        else:
+            assert False, f"monitor layout did not settle: {monitor}"
+
         window = panel_windows()[0]
         x, y = window["at"]
         w, h = window["size"]
@@ -609,10 +637,12 @@ nixosTest {
         wait_for_panel(1)
         machine.screenshot("panel-ready")
 
+        wait_for_panel(1)
         click_history_point()
         time.sleep(2)
         machine.screenshot("panel-history-empty")
 
+        wait_for_panel(1)
         click_history_point()
 
         machine.succeed(run_as("alice", "flake-updater invoke install"))
@@ -657,7 +687,13 @@ nixosTest {
             )
             assert False, f"status={status!r}\nlayers={layers!r}\npanel_log={panel_log!r}"
 
+        # The window is hidden while awaiting_password is true, and done
+        # can be reported before it is mapped again; show it and wait for
+        # it before trusting panel_windows() again.
+        machine.succeed(run_as("alice", "flake-updater show"))
+        wait_for_panel(1)
         machine.screenshot("panel-done")
+        wait_for_panel(1)
         click_history_point()
         time.sleep(2)
         machine.screenshot("panel-history")
