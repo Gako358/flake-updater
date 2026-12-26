@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.gako358.FlakeUpdater
+Exec=@out@/bin/flake-updater-gtk --gapplication-service

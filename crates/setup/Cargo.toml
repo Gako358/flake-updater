@@ -1,0 +1,25 @@
+[package]
+name = "flake-updater-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+name = "setup"
+path = "tests/setup.rs"
+
+[dependencies]
+flake-updater-contracts = { workspace = true }
+flake-updater-git = { workspace = true }
+flake-updater-nix = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

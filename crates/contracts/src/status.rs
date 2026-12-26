@@ -1,0 +1,448 @@
+use serde::{Deserialize, Serialize};
+
+pub const STATUS_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Setup,
+    #[default]
+    Idle,
+    Available,
+    Blocked,
+    Cleaning,
+    Preparing,
+    Building,
+    Activating,
+    RollingBack,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Popup {
+    #[default]
+    None,
+    Held,
+    Show,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    #[default]
+    Unchecked,
+    UpToDate,
+    Behind,
+    Diverged,
+    UnknownRevision,
+    UnknownCommit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Commit {
+    pub id: String,
+    pub subject: String,
+    pub author: String,
+    pub time: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunningSystem {
+    pub toplevel: String,
+    pub revision: Option<String>,
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Blocker {
+    NotARepository {
+        path: String,
+    },
+    WrongBranch {
+        expected: String,
+        current: Option<String>,
+    },
+    UncommittedChanges {
+        count: u32,
+        files: Vec<String>,
+    },
+    UnpushedCommits {
+        count: u32,
+    },
+    MergeRefused {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetupChoice {
+    pub path: String,
+    pub configuration: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetupInput {
+    pub label: String,
+    pub submit: String,
+    pub browse: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Setup {
+    pub choices: Vec<SetupChoice>,
+    pub input: Option<SetupInput>,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub percent: u8,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureStage {
+    Clean,
+    Prepare,
+    Build,
+    Authorize,
+    Activate,
+    RollBack,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Failure {
+    pub stage: FailureStage,
+    pub message: String,
+    pub log: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackageChange {
+    pub name: String,
+    pub kind: ChangeKind,
+    pub old: Vec<String>,
+    pub new: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClosureDiff {
+    pub packages: Vec<PackageChange>,
+    pub old_size: u64,
+    pub new_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CleanupResult {
+    pub removed: u32,
+    pub freed: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CleanupChoice {
+    pub keep: u32,
+    pub remove: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cleanup {
+    pub total: u32,
+    pub keep: u32,
+    pub label: String,
+    pub note: String,
+    pub choices: Vec<CleanupChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub old_revision: Option<String>,
+    pub new_revision: String,
+    pub commits: Vec<Commit>,
+    pub commits_total: u32,
+    pub closure: Option<ClosureDiff>,
+    pub downloaded_bytes: u64,
+    pub failed_units: Vec<String>,
+    pub cleanup: Option<CleanupResult>,
+}
+
+/// Strings: check setup update later-1h later-4h later-tomorrow cancel retry roll-back restart
+/// show hide close clean-<N> update-clean-<N> skip-clean. N is 2 to 99 without leading zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Action {
+    Check,
+    Setup,
+    Update,
+    Later1h,
+    Later4h,
+    LaterTomorrow,
+    Cancel,
+    Retry,
+    RollBack,
+    Restart,
+    Show,
+    Hide,
+    Close,
+    Clean(u32),
+    UpdateClean(u32),
+    SkipClean,
+}
+
+impl std::fmt::Display for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Action::Check => f.write_str("check"),
+            Action::Setup => f.write_str("setup"),
+            Action::Update => f.write_str("update"),
+            Action::Later1h => f.write_str("later-1h"),
+            Action::Later4h => f.write_str("later-4h"),
+            Action::LaterTomorrow => f.write_str("later-tomorrow"),
+            Action::Cancel => f.write_str("cancel"),
+            Action::Retry => f.write_str("retry"),
+            Action::RollBack => f.write_str("roll-back"),
+            Action::Restart => f.write_str("restart"),
+            Action::Show => f.write_str("show"),
+            Action::Hide => f.write_str("hide"),
+            Action::Close => f.write_str("close"),
+            Action::Clean(keep) => write!(f, "clean-{keep}"),
+            Action::UpdateClean(keep) => write!(f, "update-clean-{keep}"),
+            Action::SkipClean => f.write_str("skip-clean"),
+        }
+    }
+}
+
+fn parse_keep(text: &str) -> Result<u32, String> {
+    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
+        return Err(format!("invalid keep: {text}"));
+    }
+    let value: u32 = text.parse().map_err(|_| format!("invalid keep: {text}"))?;
+    if !(2..=99).contains(&value) {
+        return Err(format!("keep out of range: {value}"));
+    }
+    Ok(value)
+}
+
+impl std::str::FromStr for Action {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "check" => Ok(Action::Check),
+            "setup" => Ok(Action::Setup),
+            "update" => Ok(Action::Update),
+            "later-1h" => Ok(Action::Later1h),
+            "later-4h" => Ok(Action::Later4h),
+            "later-tomorrow" => Ok(Action::LaterTomorrow),
+            "cancel" => Ok(Action::Cancel),
+            "retry" => Ok(Action::Retry),
+            "roll-back" => Ok(Action::RollBack),
+            "restart" => Ok(Action::Restart),
+            "show" => Ok(Action::Show),
+            "hide" => Ok(Action::Hide),
+            "close" => Ok(Action::Close),
+            "skip-clean" => Ok(Action::SkipClean),
+            _ => {
+                if let Some(keep) = value.strip_prefix("update-clean-") {
+                    parse_keep(keep).map(Action::UpdateClean)
+                } else if let Some(keep) = value.strip_prefix("clean-") {
+                    parse_keep(keep).map(Action::Clean)
+                } else {
+                    Err(format!("unknown action: {value}"))
+                }
+            }
+        }
+    }
+}
+
+impl TryFrom<String> for Action {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<Action> for String {
+    fn from(action: Action) -> Self {
+        action.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonStyle {
+    Primary,
+    Normal,
+    Destructive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Button {
+    pub action: Action,
+    pub label: String,
+    pub style: ButtonStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    pub title: String,
+    pub message: String,
+    pub details: Vec<String>,
+    pub progress: Option<Progress>,
+    pub buttons: Vec<Button>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub schema: u32,
+    pub version: String,
+    pub phase: Phase,
+    pub popup: Popup,
+    pub view: View,
+    pub relation: Relation,
+    pub running: Option<RunningSystem>,
+    pub remote_revision: Option<String>,
+    pub commits: Vec<Commit>,
+    pub commits_total: u32,
+    pub blocker: Option<Blocker>,
+    pub failure: Option<Failure>,
+    pub summary: Option<Summary>,
+    pub restart_required: bool,
+    pub checking: bool,
+    pub awaiting_password: bool,
+    pub password_agent: bool,
+    pub focus: bool,
+    pub last_check: Option<i64>,
+    pub last_check_error: Option<String>,
+    pub next_check: Option<i64>,
+    pub snoozed_until: Option<i64>,
+    pub setup: Option<Setup>,
+    pub cleanup: Option<Cleanup>,
+    pub generations_total: Option<u32>,
+    pub last_cleanup: Option<CleanupResult>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_round_trips_through_display_and_from_str() {
+        let actions = [
+            Action::Check,
+            Action::Setup,
+            Action::Update,
+            Action::Later1h,
+            Action::Later4h,
+            Action::LaterTomorrow,
+            Action::Cancel,
+            Action::Retry,
+            Action::RollBack,
+            Action::Restart,
+            Action::Show,
+            Action::Hide,
+            Action::Close,
+            Action::Clean(5),
+            Action::Clean(99),
+            Action::UpdateClean(2),
+            Action::SkipClean,
+        ];
+        for action in actions {
+            let text = action.to_string();
+            assert_eq!(text.parse::<Action>().unwrap(), action);
+        }
+    }
+
+    #[test]
+    fn action_round_trips_through_json() {
+        let action = Action::UpdateClean(5);
+        let json = serde_json::to_string(&action).unwrap();
+        assert_eq!(json, "\"update-clean-5\"");
+        assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), action);
+    }
+
+    #[test]
+    fn action_rejects_leading_zero_and_out_of_range_keep() {
+        assert!("clean-05".parse::<Action>().is_err());
+        assert!("clean-1".parse::<Action>().is_err());
+        assert!("clean-100".parse::<Action>().is_err());
+        assert!("clean-".parse::<Action>().is_err());
+        assert!("bogus".parse::<Action>().is_err());
+    }
+
+    #[test]
+    fn status_json_shape_round_trips() {
+        let status = Status {
+            schema: STATUS_SCHEMA,
+            version: "0.1.0".to_string(),
+            phase: Phase::Idle,
+            popup: Popup::None,
+            view: View {
+                title: "Up to date".to_string(),
+                message: String::new(),
+                details: Vec::new(),
+                progress: None,
+                buttons: vec![Button {
+                    action: Action::Check,
+                    label: "Check".to_string(),
+                    style: ButtonStyle::Normal,
+                }],
+            },
+            relation: Relation::UpToDate,
+            running: None,
+            remote_revision: None,
+            commits: Vec::new(),
+            commits_total: 0,
+            blocker: None,
+            failure: None,
+            summary: None,
+            restart_required: false,
+            checking: false,
+            awaiting_password: false,
+            password_agent: false,
+            focus: false,
+            last_check: None,
+            last_check_error: None,
+            next_check: None,
+            snoozed_until: None,
+            setup: None,
+            cleanup: None,
+            generations_total: None,
+            last_cleanup: None,
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.contains("\"schema\":1"));
+        assert!(json.contains("\"phase\":\"idle\""));
+        assert!(json.contains("\"action\":\"check\""));
+        let read_back: Status = serde_json::from_str(&json).unwrap();
+        assert_eq!(read_back, status);
+    }
+
+    #[test]
+    fn blocker_json_shape_uses_the_kind_tag() {
+        let blocker = Blocker::WrongBranch {
+            expected: "main".to_string(),
+            current: Some("feature".to_string()),
+        };
+        let json = serde_json::to_string(&blocker).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"wrong_branch","expected":"main","current":"feature"}"#
+        );
+        assert_eq!(serde_json::from_str::<Blocker>(&json).unwrap(), blocker);
+    }
+}

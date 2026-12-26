@@ -1,0 +1,662 @@
+mod text;
+
+pub use text::NO_AGENT_REFUSAL;
+
+use flake_updater_contracts::state::{SetupState, State, StatusInfo};
+use flake_updater_contracts::status::{
+    Action, Button, ButtonStyle, Cleanup, CleanupChoice, FailureStage, Phase, Relation,
+    STATUS_SCHEMA, Setup, SetupChoice, SetupInput, Status, View,
+};
+
+pub fn status(state: &State, info: &StatusInfo) -> Status {
+    let cleanup = build_cleanup(state, info);
+    let (view, setup) = match state.phase {
+        Phase::Setup => {
+            let (view, setup) = setup_view_and_data(state, info);
+            (view, Some(setup))
+        }
+        Phase::Idle => (idle_view(state, info), None),
+        Phase::Available => (available_view(state, &cleanup), None),
+        Phase::Blocked => (blocked_view(state), None),
+        Phase::Cleaning => (cleaning_view(state), None),
+        Phase::Preparing => (updating_view(state, false), None),
+        Phase::Building => (updating_view(state, true), None),
+        Phase::Activating => (activating_view(state), None),
+        Phase::RollingBack => (rolling_back_view(), None),
+        Phase::Done => (done_view(state), None),
+        Phase::Failed => (failed_view(state), None),
+    };
+
+    Status {
+        schema: STATUS_SCHEMA,
+        version: info.version.clone(),
+        phase: state.phase,
+        popup: state.popup,
+        view,
+        relation: state.relation,
+        running: state.running.clone(),
+        remote_revision: state.target.as_ref().map(|target| target.revision.clone()),
+        commits: state
+            .target
+            .as_ref()
+            .map(|target| target.commits.clone())
+            .unwrap_or_default(),
+        commits_total: state
+            .target
+            .as_ref()
+            .map(|target| target.commits_total)
+            .unwrap_or(0),
+        blocker: state.blocker.clone(),
+        failure: state.failure.clone(),
+        summary: state
+            .operation
+            .as_ref()
+            .and_then(|operation| operation.summary.clone()),
+        restart_required: state.restart_required,
+        checking: state.checking,
+        awaiting_password: state.awaiting_password,
+        password_agent: state.password_agent,
+        focus: state.focus,
+        last_check: state.last_check,
+        last_check_error: state.last_check_error.clone(),
+        next_check: Some(state.next_check),
+        snoozed_until: state.snoozed_until,
+        setup,
+        cleanup,
+        generations_total: state
+            .generations
+            .as_ref()
+            .map(|generations| generations.generations.len() as u32),
+        last_cleanup: state.last_cleanup.clone(),
+    }
+}
+
+fn button(action: Action, label: &str, style: ButtonStyle) -> Button {
+    Button {
+        action,
+        label: label.to_string(),
+        style,
+    }
+}
+
+fn later_buttons() -> Vec<Button> {
+    vec![
+        button(Action::Later1h, "1 hour", ButtonStyle::Normal),
+        button(Action::Later4h, "4 hours", ButtonStyle::Normal),
+        button(Action::LaterTomorrow, "Tomorrow", ButtonStyle::Normal),
+    ]
+}
+
+fn follows_detail(state: &State) -> String {
+    let selection = state.selection.as_ref();
+    let branch = selection.map(|s| s.branch.as_str()).unwrap_or("");
+    let location = selection
+        .and_then(|s| {
+            s.checkout
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .or_else(|| s.remote.clone())
+        })
+        .unwrap_or_default();
+    let configuration = selection.map(|s| s.configuration.as_str()).unwrap_or("");
+    format!("Follows {branch} in {location} for {configuration}.")
+}
+
+fn idle_view(state: &State, info: &StatusInfo) -> View {
+    let mut view = if state.checking && state.last_check.is_none() {
+        View {
+            title: "Checking for updates".to_string(),
+            message: "The first check can take a few minutes.".to_string(),
+            details: vec![follows_detail(state)],
+            progress: None,
+            buttons: vec![],
+        }
+    } else if matches!(
+        state.relation,
+        Relation::UnknownRevision | Relation::UnknownCommit
+    ) && state.target.is_some()
+    {
+        let mut buttons = vec![
+            button(
+                Action::Update,
+                "Install newest version",
+                ButtonStyle::Primary,
+            ),
+            button(Action::Check, "Check now", ButtonStyle::Normal),
+        ];
+        if !info.preset {
+            buttons.push(button(Action::Setup, "Change folder", ButtonStyle::Normal));
+        }
+        View {
+            title: "Update detection is not ready yet".to_string(),
+            message: text::UNKNOWN_REVISION_MESSAGE.to_string(),
+            details: vec![],
+            progress: None,
+            buttons,
+        }
+    } else {
+        idle_checked_view(state, info)
+    };
+
+    if let Some(result) = &state.last_cleanup {
+        view.details.push(text::last_cleanup_detail(result));
+    }
+    view
+}
+
+fn idle_checked_view(state: &State, info: &StatusInfo) -> View {
+    let last_check_detail = info
+        .last_check_text
+        .as_ref()
+        .map(|when| format!("Last checked {when}."));
+    let mut buttons = vec![button(Action::Check, "Check now", ButtonStyle::Normal)];
+    if !info.preset {
+        buttons.push(button(Action::Setup, "Change folder", ButtonStyle::Normal));
+    }
+
+    if let Some(error) = &state.last_check_error {
+        let mut details = Vec::new();
+        if let Some(detail) = &last_check_detail {
+            details.push(detail.clone());
+        }
+        details.push(follows_detail(state));
+        return View {
+            title: "Could not check for updates".to_string(),
+            message: error.clone(),
+            details,
+            progress: None,
+            buttons,
+        };
+    }
+
+    match state.relation {
+        Relation::Behind => {
+            if state.target.is_some() {
+                buttons.insert(
+                    0,
+                    button(Action::Update, "Update now", ButtonStyle::Primary),
+                );
+            }
+            View {
+                title: "System update available".to_string(),
+                message: last_check_detail.unwrap_or_default(),
+                details: vec![follows_detail(state)],
+                progress: None,
+                buttons,
+            }
+        }
+        Relation::Diverged => View {
+            title: "System differs from the remote".to_string(),
+            message: "The running system has changes that are not on the remote.".to_string(),
+            details: vec![follows_detail(state)],
+            progress: None,
+            buttons,
+        },
+        Relation::Unchecked => View {
+            title: "Not checked yet".to_string(),
+            message: String::new(),
+            details: vec![follows_detail(state)],
+            progress: None,
+            buttons,
+        },
+        Relation::UpToDate | Relation::UnknownRevision | Relation::UnknownCommit => View {
+            title: "System is up to date".to_string(),
+            message: last_check_detail.unwrap_or_default(),
+            details: vec![follows_detail(state)],
+            progress: None,
+            buttons,
+        },
+    }
+}
+
+fn blocked_view(state: &State) -> View {
+    let branch = state
+        .selection
+        .as_ref()
+        .map(|s| s.branch.as_str())
+        .unwrap_or("");
+    let message = state
+        .blocker
+        .as_ref()
+        .map(|blocker| text::blocker_sentence(blocker, branch))
+        .unwrap_or_default();
+    let mut buttons = vec![button(Action::Check, "Check again", ButtonStyle::Primary)];
+    buttons.extend(later_buttons());
+    View {
+        title: "Update is waiting for your checkout".to_string(),
+        message,
+        details: vec![],
+        progress: None,
+        buttons,
+    }
+}
+
+fn available_view(state: &State, cleanup: &Option<Cleanup>) -> View {
+    let branch = state
+        .selection
+        .as_ref()
+        .map(|s| s.branch.as_str())
+        .unwrap_or("");
+    let total = state
+        .target
+        .as_ref()
+        .map(|target| target.commits_total)
+        .unwrap_or(0);
+    let message = format!(
+        "{total} new {} on {branch}.",
+        text::plural_word(total, "commit")
+    );
+    let mut details: Vec<String> = state
+        .target
+        .as_ref()
+        .map(|target| {
+            target
+                .commits
+                .iter()
+                .take(5)
+                .map(|c| c.subject.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(cleanup) = cleanup {
+        details.push(text::generations_detail(cleanup.total));
+    }
+    let mut buttons = vec![button(Action::Update, "Update now", ButtonStyle::Primary)];
+    buttons.extend(later_buttons());
+    View {
+        title: "System update available".to_string(),
+        message,
+        details,
+        progress: None,
+        buttons,
+    }
+}
+
+fn cleaning_view(state: &State) -> View {
+    let step = state
+        .progress
+        .as_ref()
+        .map(|progress| progress.text.clone())
+        .unwrap_or_default();
+    let message = if state.awaiting_password {
+        "Waiting for your password".to_string()
+    } else {
+        format!("{step} You can close this window. The update continues.")
+    };
+    View {
+        title: "Cleaning up".to_string(),
+        message,
+        details: vec![],
+        progress: state.progress.clone(),
+        buttons: vec![],
+    }
+}
+
+fn updating_view(state: &State, building: bool) -> View {
+    let step = state
+        .progress
+        .as_ref()
+        .map(|progress| progress.text.clone())
+        .unwrap_or_default();
+    let message = format!("{step} You can close this window. The update continues.");
+    let buttons = if building {
+        vec![button(Action::Cancel, "Cancel", ButtonStyle::Normal)]
+    } else {
+        vec![]
+    };
+    View {
+        title: "Updating".to_string(),
+        message,
+        details: vec![],
+        progress: state.progress.clone(),
+        buttons,
+    }
+}
+
+fn activating_view(state: &State) -> View {
+    let message = if state.awaiting_password {
+        "Waiting for your password"
+    } else {
+        "Switching to the new system"
+    };
+    View {
+        title: "Updating".to_string(),
+        message: message.to_string(),
+        details: vec![],
+        progress: None,
+        buttons: vec![],
+    }
+}
+
+fn rolling_back_view() -> View {
+    View {
+        title: "Rolling back".to_string(),
+        message: "Restoring the previous system".to_string(),
+        details: vec![],
+        progress: None,
+        buttons: vec![],
+    }
+}
+
+fn done_view(state: &State) -> View {
+    let rolled_back = state
+        .operation
+        .as_ref()
+        .map(|operation| operation.rolled_back)
+        .unwrap_or(false);
+    if rolled_back {
+        return View {
+            title: "Previous system restored".to_string(),
+            message: "This update will not be offered again.".to_string(),
+            details: vec![],
+            progress: None,
+            buttons: vec![button(Action::Close, "Close", ButtonStyle::Normal)],
+        };
+    }
+
+    if state.restart_required {
+        let message = if state.pending_boot.is_some() {
+            "This update takes effect after a restart.".to_string()
+        } else {
+            "The new kernel is used after a restart.".to_string()
+        };
+        return View {
+            title: "Restart to finish the update".to_string(),
+            message,
+            details: vec![],
+            progress: None,
+            buttons: vec![
+                button(Action::Restart, "Restart now", ButtonStyle::Primary),
+                button(Action::Close, "Later", ButtonStyle::Normal),
+            ],
+        };
+    }
+
+    let failed_units = state
+        .operation
+        .as_ref()
+        .and_then(|operation| operation.summary.as_ref())
+        .map(|summary| summary.failed_units.len() as u32)
+        .unwrap_or(0);
+    let message = if failed_units > 0 {
+        format!(
+            "Installed, but {failed_units} {} failed.",
+            text::plural_word(failed_units, "service")
+        )
+    } else {
+        "Everything is up to date.".to_string()
+    };
+    let mut buttons = vec![button(Action::Close, "Close", ButtonStyle::Primary)];
+    if failed_units > 0 {
+        buttons.push(button(Action::RollBack, "Roll back", ButtonStyle::Normal));
+    }
+    View {
+        title: "Update installed".to_string(),
+        message,
+        details: vec![],
+        progress: None,
+        buttons,
+    }
+}
+
+fn failed_view(state: &State) -> View {
+    let Some(failure) = state.failure.as_ref() else {
+        return View {
+            title: "Update failed".to_string(),
+            message: String::new(),
+            details: vec![],
+            progress: None,
+            buttons: vec![
+                button(Action::Retry, "Retry", ButtonStyle::Primary),
+                button(Action::Close, "Close", ButtonStyle::Normal),
+            ],
+        };
+    };
+
+    let password_needed = state.password_agent
+        && matches!(
+            failure.stage,
+            FailureStage::Clean | FailureStage::Authorize | FailureStage::RollBack
+        )
+        && failure.message == text::NO_AGENT_REFUSAL;
+    if password_needed {
+        return View {
+            title: "Password needed".to_string(),
+            message: text::PASSWORD_NEEDED_MESSAGE.to_string(),
+            details: vec![],
+            progress: None,
+            buttons: vec![
+                button(Action::Retry, "Continue", ButtonStyle::Primary),
+                button(Action::Close, "Close", ButtonStyle::Normal),
+            ],
+        };
+    }
+
+    if failure.stage == FailureStage::Clean {
+        let then_update = state
+            .cleanup_run
+            .as_ref()
+            .map(|run| run.then_update)
+            .unwrap_or(false);
+        let message = if failure.message.is_empty() {
+            "The clean-up was cancelled. Nothing was removed.".to_string()
+        } else {
+            failure.message.clone()
+        };
+        let mut buttons = vec![button(Action::Retry, "Retry", ButtonStyle::Primary)];
+        if then_update {
+            buttons.push(button(
+                Action::SkipClean,
+                "Update without clean-up",
+                ButtonStyle::Normal,
+            ));
+        }
+        buttons.push(button(Action::Close, "Close", ButtonStyle::Normal));
+        return View {
+            title: "Clean-up failed".to_string(),
+            message,
+            details: vec![],
+            progress: None,
+            buttons,
+        };
+    }
+
+    let roll_back_available = state
+        .operation
+        .as_ref()
+        .map(|operation| operation.roll_back_available)
+        .unwrap_or(false);
+    let message = if failure.stage == FailureStage::Build {
+        format!("{} Your system was not changed.", failure.message)
+    } else if !roll_back_available {
+        format!("{} Nothing was changed.", failure.message)
+    } else {
+        failure.message.clone()
+    };
+    let mut buttons = vec![button(Action::Retry, "Retry", ButtonStyle::Primary)];
+    let roll_back_offered = roll_back_available
+        && matches!(
+            failure.stage,
+            FailureStage::Activate | FailureStage::Authorize
+        );
+    if roll_back_offered {
+        buttons.push(button(Action::RollBack, "Roll back", ButtonStyle::Normal));
+    }
+    buttons.push(button(Action::Close, "Close", ButtonStyle::Normal));
+    View {
+        title: "Update failed".to_string(),
+        message,
+        details: vec![],
+        progress: None,
+        buttons,
+    }
+}
+
+fn folder_or_config_choices(setup: &SetupState) -> (Vec<SetupChoice>, Option<SetupInput>) {
+    if !setup.configurations.is_empty() {
+        let choices = setup
+            .configurations
+            .iter()
+            .map(|name| SetupChoice {
+                path: setup.path.clone(),
+                configuration: name.clone(),
+                label: name.clone(),
+            })
+            .collect();
+        (choices, None)
+    } else {
+        let choices = setup
+            .folders
+            .iter()
+            .map(|folder| SetupChoice {
+                path: folder.clone(),
+                configuration: String::new(),
+                label: folder.clone(),
+            })
+            .collect();
+        let input = Some(SetupInput {
+            label: "Folder".to_string(),
+            submit: "Use this folder".to_string(),
+            browse: "Browse".to_string(),
+        });
+        (choices, input)
+    }
+}
+
+fn setup_view_and_data(state: &State, info: &StatusInfo) -> (View, Setup) {
+    let setup = &state.setup;
+    let title = "Set up system updates".to_string();
+    let (choices, input) = folder_or_config_choices(setup);
+
+    if let Some(error) = &setup.error {
+        let mut buttons = Vec::new();
+        if info.preset {
+            buttons.push(button(Action::Check, "Check again", ButtonStyle::Normal));
+        }
+        buttons.push(button(Action::Hide, "Not now", ButtonStyle::Normal));
+        let view = View {
+            title,
+            message: error.clone(),
+            details: vec![],
+            progress: None,
+            buttons,
+        };
+        return (
+            view,
+            Setup {
+                choices,
+                input,
+                busy: setup.busy,
+            },
+        );
+    }
+
+    if !setup.configurations.is_empty() {
+        let mut buttons = Vec::new();
+        if !info.preset {
+            buttons.push(button(
+                Action::Setup,
+                "Choose another folder",
+                ButtonStyle::Normal,
+            ));
+        }
+        buttons.push(button(Action::Hide, "Not now", ButtonStyle::Normal));
+        let view = View {
+            title,
+            message: text::pick_configuration_message(&info.name),
+            details: vec![],
+            progress: None,
+            buttons,
+        };
+        return (
+            view,
+            Setup {
+                choices,
+                input,
+                busy: setup.busy,
+            },
+        );
+    }
+
+    if setup.busy {
+        let message = if setup.path.is_empty() {
+            text::looking_for_text(info.kind)
+        } else {
+            format!("Checking {}.", setup.path)
+        };
+        let buttons = if setup.path.is_empty() {
+            vec![button(Action::Hide, "Not now", ButtonStyle::Normal)]
+        } else {
+            vec![]
+        };
+        let view = View {
+            title,
+            message,
+            details: vec![],
+            progress: None,
+            buttons,
+        };
+        return (
+            view,
+            Setup {
+                choices,
+                input,
+                busy: true,
+            },
+        );
+    }
+
+    let message = if setup.folders.is_empty() {
+        "No configuration was found. Enter the folder with your flake.nix.".to_string()
+    } else {
+        text::choose_folder_text(info.kind)
+    };
+    let view = View {
+        title,
+        message,
+        details: vec![],
+        progress: None,
+        buttons: vec![button(Action::Hide, "Not now", ButtonStyle::Normal)],
+    };
+    (
+        view,
+        Setup {
+            choices,
+            input,
+            busy: false,
+        },
+    )
+}
+
+fn build_cleanup(state: &State, info: &StatusInfo) -> Option<Cleanup> {
+    if state.phase != Phase::Available {
+        return None;
+    }
+    let generations = state.generations.as_ref()?;
+    let keep = info.keep_generations;
+    if generations.removable(keep).is_empty() {
+        return None;
+    }
+    let total = generations.generations.len() as u32;
+    let choices: Vec<CleanupChoice> = (2..=99u32)
+        .filter_map(|candidate| {
+            let remove = generations.removable(candidate).len() as u32;
+            if remove > 0 {
+                Some(CleanupChoice {
+                    keep: candidate,
+                    remove,
+                    text: text::cleanup_choice_text(candidate, remove, total),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    Some(Cleanup {
+        total,
+        keep,
+        label: "Clean up first".to_string(),
+        note: text::cleanup_note(info.kind),
+        choices,
+    })
+}

@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Gako358/flake-updater"
+rust-version = "1.92"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused = { level = "deny", priority = -1 }
+[workspace.lints.clippy]
+all = "deny"
+
+[workspace.dependencies]
+flake-updater-contracts = { path = "crates/contracts" }
+flake-updater-engine = { path = "crates/engine" }
+flake-updater-view = { path = "crates/view" }
+flake-updater-git = { path = "crates/git" }
+flake-updater-nix = { path = "crates/nix" }
+flake-updater-setup = { path = "crates/setup" }
+flake-updater-activation = { path = "crates/activation" }
+flake-updater-desktop = { path = "crates/desktop" }
+adw = { package = "libadwaita", version = "0.9.1", features = ["v1_5"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gtk = { package = "gtk4", version = "0.11.3", features = ["v4_12"] }
+rustix = { version = "1.1", features = ["process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "process", "signal", "sync", "time", "io-util", "net"] }
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }

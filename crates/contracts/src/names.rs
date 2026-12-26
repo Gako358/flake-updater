@@ -1,0 +1,12 @@
+pub const DAEMON_NAME: &str = "io.github.gako358.FlakeUpdater1";
+pub const DAEMON_PATH: &str = "/io/github/gako358/FlakeUpdater1";
+pub const HELPER_NAME: &str = "io.github.gako358.FlakeUpdaterHelper1";
+pub const HELPER_PATH: &str = "/io/github/gako358/FlakeUpdaterHelper1";
+pub const APP_ID: &str = "io.github.gako358.FlakeUpdater";
+pub const APP_PATH: &str = "/io/github/gako358/FlakeUpdater";
+pub const POLKIT_ACTIVATE: &str = "io.github.gako358.FlakeUpdater.activate";
+pub const POLKIT_ROLL_BACK: &str = "io.github.gako358.FlakeUpdater.roll-back";
+pub const POLKIT_CLEAN: &str = "io.github.gako358.FlakeUpdater.clean";
+pub const SYSTEM_ACTIVATION_UNIT: &str = "flake-updater-activation.service";
+pub const HOME_ACTIVATION_UNIT: &str = "flake-updater-home-activation.service";
+pub const PANEL_UNIT: &str = "flake-updater-panel.service";

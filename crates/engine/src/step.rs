@@ -1,0 +1,1296 @@
+use flake_updater_contracts::activation::ActivationOutcome;
+use flake_updater_contracts::config::{TargetKind, Ui};
+use flake_updater_contracts::generations::MIN_KEEP;
+use flake_updater_contracts::state::{
+    ActivationRecord, BuildFailure, Context, Effect, Event, Fullscreen, Operation, PendingBoot,
+    SetupError, SetupOutcome, SetupState, State,
+};
+use flake_updater_contracts::status::{
+    Action, Blocker, CleanupResult, Failure, FailureStage, Phase, Popup, Progress, Relation,
+    Summary,
+};
+
+use crate::InvalidAction;
+
+/// Runs `event` against a clone of `state`, committing the result only when
+/// the action was valid, so that `state` is left untouched on `InvalidAction`.
+pub fn step(state: &mut State, event: Event, ctx: &Context) -> Result<Vec<Effect>, InvalidAction> {
+    let mut working = state.clone();
+    let effects = apply(&mut working, event, ctx)?;
+    *state = working;
+    Ok(effects)
+}
+
+fn apply(state: &mut State, event: Event, ctx: &Context) -> Result<Vec<Effect>, InvalidAction> {
+    match event {
+        Event::Started => Ok(handle_started(state, ctx)),
+        Event::Tick => Ok(handle_tick(state, ctx)),
+        Event::Invoke(action) => handle_invoke(state, ctx, action),
+        Event::CheckFinished(result) => Ok(handle_check_finished(state, ctx, result)),
+        Event::PrepareFinished(result) => Ok(handle_prepare_finished(state, ctx, result)),
+        Event::BuildProgress(progress) => Ok(handle_build_progress(state, progress)),
+        Event::BuildFinished(result) => Ok(handle_build_finished(state, ctx, result)),
+        Event::ActivationStarted => Ok(handle_activation_started(state)),
+        Event::ActivationRefused { message, no_agent } => {
+            Ok(handle_activation_refused(state, ctx, message, no_agent))
+        }
+        Event::ActivationReported {
+            report,
+            current_toplevel,
+            restart_required,
+        } => Ok(handle_activation_reported(
+            state,
+            ctx,
+            report,
+            current_toplevel,
+            restart_required,
+        )),
+        Event::Fullscreen(fullscreen) => Ok(handle_fullscreen(state, fullscreen)),
+        Event::NotificationClicked => Ok(handle_notification_clicked(state)),
+        Event::GenerationsRead(set) => {
+            state.generations = set;
+            Ok(Vec::new())
+        }
+        Event::CleanupProgress(text) => Ok(handle_cleanup_progress(state, text)),
+        Event::CleanupNotNeeded => Ok(handle_cleanup_not_needed(state, ctx)),
+        Event::FoldersFound(folders) => Ok(handle_folders_found(state, folders)),
+        Event::Choose {
+            path,
+            configuration,
+        } => handle_choose(state, ctx, path, configuration),
+        Event::SetupChecked(result) => Ok(handle_setup_checked(state, ctx, result)),
+    }
+}
+
+// --- Cross-cutting helpers -------------------------------------------------
+
+/// Sets the popup to held and probes fullscreen, but only when it was none.
+fn maybe_hold(state: &mut State, effects: &mut Vec<Effect>) {
+    if state.popup == Popup::None {
+        state.popup = Popup::Held;
+        state.focus = false;
+        state.notified = false;
+        effects.push(Effect::ProbeFullscreen);
+    }
+}
+
+/// Sets the popup to none. Closing a shown panel popup also stops the panel.
+fn close_popup(state: &mut State, ctx: &Context, effects: &mut Vec<Effect>) {
+    let was_show = state.popup == Popup::Show;
+    state.popup = Popup::None;
+    state.focus = false;
+    state.notified = false;
+    if was_show && ctx.ui == Ui::Panel {
+        effects.push(Effect::ClosePanel);
+    }
+}
+
+fn enter_done(state: &mut State, ctx: &Context, effects: &mut Vec<Effect>) {
+    state.phase = Phase::Done;
+    maybe_hold(state, effects);
+    state.next_check = ctx.now + ctx.interval_seconds;
+}
+
+fn enter_failed(
+    state: &mut State,
+    ctx: &Context,
+    stage: FailureStage,
+    message: String,
+    log: Vec<String>,
+    effects: &mut Vec<Effect>,
+) {
+    state.phase = Phase::Failed;
+    state.failure = Some(Failure {
+        stage,
+        message,
+        log,
+    });
+    maybe_hold(state, effects);
+    state.next_check = ctx.now + ctx.interval_seconds;
+}
+
+fn enter_blocked(state: &mut State, blocker: Blocker, effects: &mut Vec<Effect>) {
+    state.phase = Phase::Blocked;
+    state.blocker = Some(blocker);
+    maybe_hold(state, effects);
+}
+
+fn push_activation(state: &mut State, record: ActivationRecord) {
+    state.activations.push(record);
+    let len = state.activations.len();
+    if len > 20 {
+        state.activations.drain(0..len - 20);
+    }
+}
+
+/// Records which activation attempt actually touched the profile (the one
+/// whose ID the helper's rollback.json holds), and keeps a roll back
+/// available once that happened even if a later attempt for the same
+/// operation fails before touching the profile again.
+fn record_profile_change(
+    operation: &mut Operation,
+    report_operation_id: &str,
+    profile_changed: bool,
+) {
+    if profile_changed {
+        operation.recorded_id = Some(report_operation_id.to_string());
+    }
+    operation.roll_back_available = profile_changed || operation.recorded_id.is_some();
+}
+
+fn check_effect(state: &State) -> Effect {
+    let assume_revision = state
+        .pending_boot
+        .as_ref()
+        .filter(|pending| pending.boot_id == state.boot_id)
+        .map(|pending| pending.revision.clone());
+    Effect::Check { assume_revision }
+}
+
+fn push_check(state: &mut State, ctx: &Context, effects: &mut Vec<Effect>) {
+    state.checking = true;
+    state.next_check = ctx.now + ctx.interval_seconds;
+    // Read before the check result, so a disappeared generation does not
+    // wait for a clean-up to be noticed.
+    effects.push(Effect::ReadGenerations);
+    effects.push(check_effect(state));
+}
+
+/// Builds the operation and starts preparing (with a checkout) or building
+/// (without one) for `state.target`.
+fn start_update(state: &mut State, ctx: &Context, effects: &mut Vec<Effect>) {
+    let Some(target) = state.target.clone() else {
+        return;
+    };
+    let old_revision = state.running.as_ref().and_then(|r| r.revision.clone());
+    let previous_toplevel = state.running.as_ref().map(|r| r.toplevel.clone());
+    state.operation = Some(Operation {
+        id: ctx.fresh_id.clone(),
+        roll_back_id: None,
+        recorded_id: None,
+        target: target.clone(),
+        old_revision,
+        toplevel: None,
+        previous_toplevel,
+        summary: None,
+        roll_back_available: false,
+        rolled_back: false,
+    });
+    state.progress = None;
+    state.cancelling = false;
+    let has_checkout = state
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.checkout.is_some());
+    if has_checkout {
+        state.phase = Phase::Preparing;
+        effects.push(Effect::Prepare {
+            target: target.revision,
+        });
+    } else {
+        state.phase = Phase::Building;
+        effects.push(Effect::Build {
+            target: target.revision,
+        });
+    }
+}
+
+fn start_clean(state: &mut State, ctx: &Context, keep: u32, then_update: bool) -> Vec<Effect> {
+    let operation_id = ctx.fresh_id.clone();
+    state.cleanup_run = Some(flake_updater_contracts::state::CleanupRun {
+        operation_id: operation_id.clone(),
+        keep,
+        then_update,
+    });
+    state.phase = Phase::Cleaning;
+    state.awaiting_password = ctx.kind == TargetKind::Nixos;
+    state.progress = None;
+    vec![Effect::RemoveOutLink, Effect::Clean { operation_id, keep }]
+}
+
+/// Finishes a clean, either continuing into an update or returning to an
+/// idle-ish phase. Shared by the `cleaned` report and `CleanupNotNeeded`.
+fn finish_cleaning(
+    state: &mut State,
+    ctx: &Context,
+    result: CleanupResult,
+    effects: &mut Vec<Effect>,
+) {
+    let then_update = state
+        .cleanup_run
+        .as_ref()
+        .is_some_and(|run| run.then_update);
+    state.last_cleanup = Some(result);
+    state.cleanup_run = None;
+    state.awaiting_password = false;
+    effects.push(Effect::ReadGenerations);
+    if then_update {
+        start_update(state, ctx, effects);
+    } else if state.relation == Relation::Behind {
+        // Check the relation before a stale blocker: up to date (or
+        // anything else) goes idle even if a blocker was recorded earlier.
+        state.phase = if state.blocker.is_some() {
+            Phase::Blocked
+        } else {
+            Phase::Available
+        };
+    } else {
+        state.phase = Phase::Idle;
+    }
+}
+
+fn notify_text(state: &State) -> (String, String) {
+    match state.phase {
+        Phase::Available => (
+            "System update available".to_string(),
+            "An update is available.".to_string(),
+        ),
+        Phase::Blocked => (
+            "Update is waiting for your checkout".to_string(),
+            "An update needs your attention.".to_string(),
+        ),
+        Phase::Done => (
+            "Update installed".to_string(),
+            "The update finished.".to_string(),
+        ),
+        Phase::Failed => (
+            "Update failed".to_string(),
+            "The update failed.".to_string(),
+        ),
+        Phase::Setup => (
+            "Set up system updates".to_string(),
+            "Choose the folder with your configuration.".to_string(),
+        ),
+        _ => ("Flake updater".to_string(), String::new()),
+    }
+}
+
+// --- Event::Started ----------------------------------------------------
+
+fn handle_started(state: &mut State, ctx: &Context) -> Vec<Effect> {
+    let mut effects = vec![Effect::ReadGenerations];
+    let rebooted = state.boot_id != ctx.boot_id;
+    if rebooted {
+        state.pending_boot = None;
+        state.restart_required = false;
+    }
+    state.boot_id = ctx.boot_id.clone();
+
+    let selection_ok = state.selection.is_some() && ctx.selection_valid;
+    if !selection_ok {
+        state.phase = Phase::Setup;
+        state.setup.busy = true;
+        if ctx.preset {
+            state.popup = Popup::None;
+            effects.push(Effect::CheckFolder {
+                path: String::new(),
+                configuration: String::new(),
+            });
+        } else {
+            state.popup = Popup::Held;
+            effects.push(Effect::FindFolders);
+            effects.push(Effect::ProbeFullscreen);
+        }
+    } else if state.phase == Phase::Setup {
+        state.phase = Phase::Idle;
+    } else {
+        match state.phase {
+            Phase::Idle | Phase::Available | Phase::Blocked | Phase::Failed => {
+                if rebooted && let Some(operation) = state.operation.as_mut() {
+                    // Clear recorded_id too: otherwise a retry that fails
+                    // early (before touching the profile again) would still
+                    // offer a roll back the helper no longer has a record of.
+                    operation.roll_back_available = false;
+                    operation.recorded_id = None;
+                }
+            }
+            Phase::Preparing | Phase::Building => {
+                state.phase = Phase::Available;
+                maybe_hold(state, &mut effects);
+            }
+            Phase::Activating => {
+                let operation_id = state
+                    .operation
+                    .as_ref()
+                    .map(|operation| operation.id.clone())
+                    .unwrap_or_default();
+                effects.push(Effect::PollActivation { operation_id });
+            }
+            Phase::RollingBack => {
+                let operation_id = state
+                    .operation
+                    .as_ref()
+                    .and_then(|operation| operation.roll_back_id.clone())
+                    .unwrap_or_default();
+                effects.push(Effect::PollActivation { operation_id });
+            }
+            Phase::Done => {
+                if rebooted {
+                    state.phase = Phase::Idle;
+                    state.popup = Popup::None;
+                    state.focus = false;
+                    state.notified = false;
+                }
+            }
+            Phase::Cleaning => {
+                if rebooted {
+                    state.phase = if state.target.is_some() {
+                        Phase::Available
+                    } else {
+                        Phase::Idle
+                    };
+                    state.popup = Popup::Held;
+                } else {
+                    let operation_id = state
+                        .cleanup_run
+                        .as_ref()
+                        .map(|run| run.operation_id.clone())
+                        .unwrap_or_default();
+                    effects.push(Effect::PollActivation { operation_id });
+                }
+            }
+            Phase::Setup => {}
+        }
+    }
+
+    state.next_check = state.next_check.min(ctx.now + 60);
+    match state.popup {
+        Popup::Show => effects.push(Effect::EnsureApp),
+        Popup::None if ctx.ui == Ui::Panel => effects.push(Effect::ClosePanel),
+        _ => {}
+    }
+    effects
+}
+
+// --- Event::Tick ---------------------------------------------------------
+
+fn handle_tick(state: &mut State, ctx: &Context) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    match state.phase {
+        Phase::Idle | Phase::Available | Phase::Blocked => {
+            if let Some(snoozed_until) = state.snoozed_until {
+                // A running snooze stays quiet even if `next_check` (set
+                // independently, e.g. clamped on a restart) has passed.
+                if ctx.now >= snoozed_until {
+                    state.snoozed_until = None;
+                    push_check(state, ctx, &mut effects);
+                }
+            } else if ctx.now >= state.next_check {
+                push_check(state, ctx, &mut effects);
+            }
+        }
+        Phase::Done => {
+            if ctx.now >= state.next_check && state.popup == Popup::None {
+                state.phase = Phase::Idle;
+                push_check(state, ctx, &mut effects);
+            }
+        }
+        Phase::Failed => {
+            if ctx.now >= state.next_check && state.popup == Popup::None {
+                state.next_check = ctx.now + ctx.interval_seconds;
+                maybe_hold(state, &mut effects);
+            }
+        }
+        Phase::Setup if ctx.preset => {
+            let no_error_or_names =
+                state.setup.error.is_none() && state.setup.configurations.is_empty();
+            if !state.setup.busy && ctx.now >= state.next_check && no_error_or_names {
+                state.setup.busy = true;
+                effects.push(Effect::CheckFolder {
+                    path: String::new(),
+                    configuration: String::new(),
+                });
+            }
+        }
+        _ => {}
+    }
+    effects
+}
+
+// --- Event::Invoke ---------------------------------------------------------
+
+fn handle_invoke(
+    state: &mut State,
+    ctx: &Context,
+    action: Action,
+) -> Result<Vec<Effect>, InvalidAction> {
+    match action {
+        Action::Show => {
+            state.popup = Popup::Show;
+            state.focus = true;
+            state.notified = false;
+            Ok(vec![Effect::OpenApp])
+        }
+        Action::Hide => {
+            let mut effects = Vec::new();
+            if state.phase == Phase::Setup && state.selection.is_some() && ctx.selection_valid {
+                state.phase = Phase::Idle;
+            }
+            close_popup(state, ctx, &mut effects);
+            Ok(effects)
+        }
+        Action::Check => match state.phase {
+            Phase::Idle | Phase::Available | Phase::Blocked => {
+                let mut effects = Vec::new();
+                push_check(state, ctx, &mut effects);
+                Ok(effects)
+            }
+            Phase::Setup if ctx.preset => {
+                state.setup.busy = true;
+                Ok(vec![Effect::CheckFolder {
+                    path: String::new(),
+                    configuration: String::new(),
+                }])
+            }
+            _ => Err(InvalidAction(action)),
+        },
+        Action::Setup => {
+            let valid = !ctx.preset
+                && matches!(
+                    state.phase,
+                    Phase::Setup | Phase::Idle | Phase::Available | Phase::Blocked
+                );
+            if !valid {
+                return Err(InvalidAction(action));
+            }
+            state.phase = Phase::Setup;
+            state.setup = SetupState {
+                busy: true,
+                ..Default::default()
+            };
+            state.target = None;
+            state.popup = Popup::Show;
+            state.focus = true;
+            state.notified = false;
+            Ok(vec![Effect::FindFolders, Effect::OpenApp])
+        }
+        Action::Update => {
+            let valid = state.phase == Phase::Available
+                || (state.phase == Phase::Idle && state.target.is_some());
+            if !valid {
+                return Err(InvalidAction(action));
+            }
+            state.last_cleanup = None;
+            let mut effects = Vec::new();
+            start_update(state, ctx, &mut effects);
+            Ok(effects)
+        }
+        Action::Cancel => {
+            if state.phase != Phase::Building {
+                return Err(InvalidAction(action));
+            }
+            state.cancelling = true;
+            Ok(vec![Effect::CancelBuild])
+        }
+        Action::Retry => handle_retry(state, ctx, action),
+        Action::RollBack => {
+            let available = match state.phase {
+                // A retry that fails before authorization (or before
+                // activation) lands in authorize or activate, but an
+                // earlier attempt of the same operation may already have
+                // changed the profile; roll_back_available/recorded_id
+                // stay set either way, so both stages are accepted.
+                Phase::Failed => {
+                    matches!(
+                        state.failure.as_ref().map(|failure| failure.stage),
+                        Some(FailureStage::Activate) | Some(FailureStage::Authorize)
+                    ) && state
+                        .operation
+                        .as_ref()
+                        .is_some_and(|operation| operation.roll_back_available)
+                }
+                Phase::Done => state
+                    .operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.roll_back_available),
+                _ => false,
+            };
+            if !available {
+                return Err(InvalidAction(action));
+            }
+            // The helper's rollback.json is keyed by whichever activation
+            // attempt actually recorded it (recorded_id), not necessarily
+            // the current attempt's own ID.
+            let failed_operation_id = state
+                .operation
+                .as_ref()
+                .map(|operation| {
+                    operation
+                        .recorded_id
+                        .clone()
+                        .unwrap_or_else(|| operation.id.clone())
+                })
+                .unwrap_or_default();
+            let roll_back_id = ctx.fresh_id.clone();
+            if let Some(operation) = state.operation.as_mut() {
+                operation.roll_back_id = Some(roll_back_id.clone());
+            }
+            state.phase = Phase::RollingBack;
+            state.awaiting_password = ctx.kind == TargetKind::Nixos;
+            state.failure = None;
+            Ok(vec![Effect::RollBack {
+                operation_id: roll_back_id,
+                failed_operation_id,
+            }])
+        }
+        Action::Restart => {
+            if state.phase != Phase::Done || !state.restart_required {
+                return Err(InvalidAction(action));
+            }
+            Ok(vec![Effect::Reboot])
+        }
+        Action::Close => {
+            if !matches!(state.phase, Phase::Done | Phase::Failed) {
+                return Err(InvalidAction(action));
+            }
+            state.phase = Phase::Idle;
+            let mut effects = Vec::new();
+            close_popup(state, ctx, &mut effects);
+            effects.push(Effect::CloseNotification);
+            effects.push(Effect::RemoveOutLink);
+            Ok(effects)
+        }
+        Action::Later1h | Action::Later4h | Action::LaterTomorrow => {
+            if !matches!(state.phase, Phase::Available | Phase::Blocked) {
+                return Err(InvalidAction(action));
+            }
+            state.snoozed_until = Some(match action {
+                Action::Later1h => ctx.now + 3600,
+                Action::Later4h => ctx.now + 14400,
+                _ => ctx.tomorrow,
+            });
+            let mut effects = Vec::new();
+            close_popup(state, ctx, &mut effects);
+            effects.push(Effect::CloseNotification);
+            Ok(effects)
+        }
+        Action::Clean(keep) => {
+            if !matches!(state.phase, Phase::Idle | Phase::Available | Phase::Blocked) {
+                return Err(InvalidAction(action));
+            }
+            Ok(start_clean(state, ctx, keep, false))
+        }
+        Action::UpdateClean(keep) => {
+            let valid = state.phase == Phase::Available
+                || (state.phase == Phase::Idle && state.target.is_some());
+            if !valid {
+                return Err(InvalidAction(action));
+            }
+            Ok(start_clean(state, ctx, keep, true))
+        }
+        Action::SkipClean => {
+            let valid = state.phase == Phase::Failed
+                && state.failure.as_ref().map(|failure| failure.stage) == Some(FailureStage::Clean)
+                && state
+                    .cleanup_run
+                    .as_ref()
+                    .is_some_and(|run| run.then_update);
+            if !valid {
+                return Err(InvalidAction(action));
+            }
+            state.failure = None;
+            state.cleanup_run = None;
+            let mut effects = Vec::new();
+            start_update(state, ctx, &mut effects);
+            Ok(effects)
+        }
+    }
+}
+
+fn handle_retry(
+    state: &mut State,
+    ctx: &Context,
+    action: Action,
+) -> Result<Vec<Effect>, InvalidAction> {
+    if state.phase != Phase::Failed {
+        return Err(InvalidAction(action));
+    }
+    let Some(stage) = state.failure.as_ref().map(|failure| failure.stage) else {
+        return Err(InvalidAction(action));
+    };
+    let target_revision = state
+        .operation
+        .as_ref()
+        .map(|operation| operation.target.revision.clone())
+        .unwrap_or_default();
+    match stage {
+        FailureStage::Prepare => {
+            state.phase = Phase::Preparing;
+            state.failure = None;
+            Ok(vec![Effect::Prepare {
+                target: target_revision,
+            }])
+        }
+        FailureStage::Build => {
+            state.phase = Phase::Building;
+            state.failure = None;
+            Ok(vec![Effect::Build {
+                target: target_revision,
+            }])
+        }
+        FailureStage::Authorize | FailureStage::Activate => {
+            let new_id = ctx.fresh_id.clone();
+            let toplevel = state
+                .operation
+                .as_ref()
+                .and_then(|operation| operation.toplevel.clone())
+                .unwrap_or_default();
+            if let Some(operation) = state.operation.as_mut() {
+                operation.id = new_id.clone();
+                // A new activation attempt invalidates any roll back ID
+                // recorded for the previous one.
+                operation.roll_back_id = None;
+            }
+            state.phase = Phase::Activating;
+            state.awaiting_password = ctx.kind == TargetKind::Nixos;
+            state.failure = None;
+            Ok(vec![Effect::Activate {
+                operation_id: new_id,
+                toplevel,
+            }])
+        }
+        FailureStage::RollBack => {
+            // recorded_id (falling back to operation.id) stays the ID the
+            // helper's rollback.json holds across any number of retries.
+            let failed_operation_id = state
+                .operation
+                .as_ref()
+                .map(|operation| {
+                    operation
+                        .recorded_id
+                        .clone()
+                        .unwrap_or_else(|| operation.id.clone())
+                })
+                .unwrap_or_default();
+            let roll_back_id = ctx.fresh_id.clone();
+            if let Some(operation) = state.operation.as_mut() {
+                operation.roll_back_id = Some(roll_back_id.clone());
+            }
+            state.phase = Phase::RollingBack;
+            state.awaiting_password = ctx.kind == TargetKind::Nixos;
+            state.failure = None;
+            Ok(vec![Effect::RollBack {
+                operation_id: roll_back_id,
+                failed_operation_id,
+            }])
+        }
+        FailureStage::Clean => {
+            let new_id = ctx.fresh_id.clone();
+            let keep = state
+                .cleanup_run
+                .as_ref()
+                .map(|run| run.keep)
+                .unwrap_or(MIN_KEEP);
+            if let Some(run) = state.cleanup_run.as_mut() {
+                run.operation_id = new_id.clone();
+            }
+            state.phase = Phase::Cleaning;
+            state.awaiting_password = ctx.kind == TargetKind::Nixos;
+            state.failure = None;
+            Ok(vec![Effect::Clean {
+                operation_id: new_id,
+                keep,
+            }])
+        }
+    }
+}
+
+// --- Checks ----------------------------------------------------------------
+
+fn handle_check_finished(
+    state: &mut State,
+    ctx: &Context,
+    result: Result<flake_updater_contracts::state::CheckReport, String>,
+) -> Vec<Effect> {
+    if !matches!(state.phase, Phase::Idle | Phase::Available | Phase::Blocked) {
+        return Vec::new();
+    }
+    state.checking = false;
+    let mut effects = Vec::new();
+    match result {
+        Err(message) => {
+            state.last_check_error = Some(message);
+            state.next_check = ctx.now + ctx.interval_seconds.min(900);
+        }
+        Ok(report) => {
+            state.last_check = Some(ctx.now);
+            state.last_check_error = None;
+            state.running = Some(report.running);
+            state.relation = report.relation;
+            state.blocker = report.blocker.clone();
+            state.searched = report.searched;
+            if let Some(identified) = report.identified {
+                push_activation(state, identified);
+            }
+            match report.relation {
+                Relation::UpToDate
+                | Relation::Diverged
+                | Relation::UnknownRevision
+                | Relation::UnknownCommit => {
+                    state.target = report.target;
+                    effects.push(Effect::CloseNotification);
+                    if state.popup == Popup::Held {
+                        state.popup = Popup::None;
+                        state.focus = false;
+                        state.notified = false;
+                    }
+                    state.phase = Phase::Idle;
+                }
+                Relation::Behind => {
+                    let skipped = report
+                        .target
+                        .as_ref()
+                        .zip(state.skipped_revision.as_ref())
+                        .is_some_and(|(target, skip)| &target.revision == skip);
+                    if skipped {
+                        state.target = None;
+                        state.phase = Phase::Idle;
+                    } else {
+                        state.target = report.target;
+                        if let Some(blocker) = report.blocker {
+                            state.phase = Phase::Blocked;
+                            state.blocker = Some(blocker);
+                        } else {
+                            state.phase = Phase::Available;
+                        }
+                        let snoozed = state.snoozed_until.is_some_and(|until| ctx.now < until);
+                        if !snoozed && state.popup == Popup::None {
+                            maybe_hold(state, &mut effects);
+                        } else if state.popup == Popup::Held && state.notified {
+                            let (title, body) = notify_text(state);
+                            effects.push(Effect::Notify { title, body });
+                        }
+                    }
+                }
+                Relation::Unchecked => {}
+            }
+        }
+    }
+    effects
+}
+
+fn handle_prepare_finished(
+    state: &mut State,
+    ctx: &Context,
+    result: Result<Option<Blocker>, String>,
+) -> Vec<Effect> {
+    if state.phase != Phase::Preparing {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    match result {
+        Ok(None) => {
+            state.phase = Phase::Building;
+            let target_revision = state
+                .operation
+                .as_ref()
+                .map(|operation| operation.target.revision.clone())
+                .unwrap_or_default();
+            effects.push(Effect::Build {
+                target: target_revision,
+            });
+        }
+        Ok(Some(blocker)) => {
+            state.operation = None;
+            enter_blocked(state, blocker, &mut effects);
+        }
+        Err(message) => {
+            enter_failed(
+                state,
+                ctx,
+                FailureStage::Prepare,
+                message,
+                Vec::new(),
+                &mut effects,
+            );
+        }
+    }
+    effects
+}
+
+fn handle_build_progress(state: &mut State, progress: Progress) -> Vec<Effect> {
+    if state.phase != Phase::Building {
+        return Vec::new();
+    }
+    let previous_percent = state
+        .progress
+        .as_ref()
+        .map_or(0, |progress| progress.percent);
+    state.progress = Some(Progress {
+        percent: progress.percent.max(previous_percent),
+        text: progress.text,
+    });
+    Vec::new()
+}
+
+fn handle_build_finished(
+    state: &mut State,
+    ctx: &Context,
+    result: Result<flake_updater_contracts::state::BuildOutcome, BuildFailure>,
+) -> Vec<Effect> {
+    if state.phase != Phase::Building {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    match result {
+        Ok(outcome) => {
+            let last_cleanup = state.last_cleanup.clone();
+            let (target_revision, operation_id) = {
+                let Some(operation) = state.operation.as_mut() else {
+                    return effects;
+                };
+                operation.toplevel = Some(outcome.toplevel.clone());
+                operation.previous_toplevel = Some(outcome.previous_toplevel.clone());
+                operation.summary = Some(Summary {
+                    old_revision: operation.old_revision.clone(),
+                    new_revision: operation.target.revision.clone(),
+                    commits: operation.target.commits.clone(),
+                    commits_total: operation.target.commits_total,
+                    closure: outcome.closure.clone(),
+                    downloaded_bytes: outcome.downloaded_bytes,
+                    failed_units: Vec::new(),
+                    cleanup: last_cleanup,
+                });
+                (operation.target.revision.clone(), operation.id.clone())
+            };
+            state.progress = None;
+            if outcome.toplevel == outcome.previous_toplevel {
+                push_activation(
+                    state,
+                    ActivationRecord {
+                        toplevel: outcome.toplevel,
+                        revision: target_revision,
+                    },
+                );
+                enter_done(state, ctx, &mut effects);
+                effects.push(Effect::RemoveOutLink);
+                effects.push(Effect::RestartDaemon);
+            } else {
+                state.phase = Phase::Activating;
+                state.awaiting_password = ctx.kind == TargetKind::Nixos;
+                effects.push(Effect::Activate {
+                    operation_id,
+                    toplevel: outcome.toplevel,
+                });
+            }
+        }
+        Err(BuildFailure::Cancelled) => {
+            state.phase = Phase::Available;
+            state.cancelling = false;
+            state.progress = None;
+            state.operation = None;
+        }
+        Err(BuildFailure::Failed { message, log }) => {
+            state.cancelling = false;
+            state.progress = None;
+            enter_failed(state, ctx, FailureStage::Build, message, log, &mut effects);
+        }
+    }
+    effects
+}
+
+// --- Activation --------------------------------------------------------
+
+fn handle_activation_started(state: &mut State) -> Vec<Effect> {
+    if matches!(
+        state.phase,
+        Phase::Activating | Phase::RollingBack | Phase::Cleaning
+    ) {
+        state.awaiting_password = false;
+    }
+    Vec::new()
+}
+
+fn handle_activation_refused(
+    state: &mut State,
+    ctx: &Context,
+    message: String,
+    no_agent: bool,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    let stage = match state.phase {
+        Phase::Activating => Some(FailureStage::Authorize),
+        Phase::Cleaning => Some(FailureStage::Clean),
+        Phase::RollingBack => Some(FailureStage::RollBack),
+        _ => None,
+    };
+    let Some(stage) = stage else {
+        return effects;
+    };
+    state.awaiting_password = false;
+    if no_agent && ctx.ui == Ui::Panel {
+        state.password_agent = true;
+    }
+    enter_failed(state, ctx, stage, message, Vec::new(), &mut effects);
+    if stage == FailureStage::Clean {
+        effects.push(Effect::ReadGenerations);
+    }
+    effects
+}
+
+fn handle_activation_reported(
+    state: &mut State,
+    ctx: &Context,
+    report: Option<flake_updater_contracts::activation::ActivationReport>,
+    current_toplevel: String,
+    restart_required: bool,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    match state.phase {
+        Phase::Activating => {
+            handle_activating_report(
+                state,
+                ctx,
+                report,
+                current_toplevel,
+                restart_required,
+                &mut effects,
+            );
+        }
+        Phase::RollingBack => {
+            handle_rolling_back_report(state, ctx, report, &mut effects);
+        }
+        Phase::Cleaning => {
+            handle_cleaning_report(state, ctx, report, &mut effects);
+        }
+        _ => {}
+    }
+    effects
+}
+
+fn finish_activation(
+    state: &mut State,
+    ctx: &Context,
+    report_operation_id: &str,
+    profile_changed: bool,
+    failed_units: Vec<String>,
+    restart_required: bool,
+    effects: &mut Vec<Effect>,
+) {
+    let last_cleanup = state.last_cleanup.clone();
+    let (toplevel, revision) = {
+        let Some(operation) = state.operation.as_mut() else {
+            return;
+        };
+        record_profile_change(operation, report_operation_id, profile_changed);
+        if let Some(summary) = operation.summary.as_mut() {
+            summary.failed_units = failed_units;
+            summary.cleanup = last_cleanup;
+        }
+        (
+            operation.toplevel.clone().unwrap_or_default(),
+            operation.target.revision.clone(),
+        )
+    };
+    state.restart_required = restart_required;
+    state.snoozed_until = None;
+    push_activation(state, ActivationRecord { toplevel, revision });
+    enter_done(state, ctx, effects);
+    effects.push(Effect::RemoveOutLink);
+    effects.push(Effect::RestartDaemon);
+}
+
+fn handle_activating_report(
+    state: &mut State,
+    ctx: &Context,
+    report: Option<flake_updater_contracts::activation::ActivationReport>,
+    current_toplevel: String,
+    restart_required: bool,
+    effects: &mut Vec<Effect>,
+) {
+    match report {
+        Some(report)
+            if matches!(
+                report.outcome,
+                Some(ActivationOutcome::Switched) | Some(ActivationOutcome::SwitchedWithFailures)
+            ) =>
+        {
+            finish_activation(
+                state,
+                ctx,
+                &report.operation_id,
+                report.profile_changed,
+                report.failed_units,
+                restart_required,
+                effects,
+            );
+        }
+        Some(report) if report.outcome == Some(ActivationOutcome::NextBoot) => {
+            let revision = state
+                .operation
+                .as_ref()
+                .map(|operation| operation.target.revision.clone())
+                .unwrap_or_default();
+            state.pending_boot = Some(PendingBoot {
+                boot_id: ctx.boot_id.clone(),
+                revision,
+            });
+            finish_activation(
+                state,
+                ctx,
+                &report.operation_id,
+                report.profile_changed,
+                report.failed_units,
+                true,
+                effects,
+            );
+        }
+        Some(report) if report.outcome == Some(ActivationOutcome::Failed) => {
+            if let Some(operation) = state.operation.as_mut() {
+                record_profile_change(operation, &report.operation_id, report.profile_changed);
+            }
+            enter_failed(
+                state,
+                ctx,
+                FailureStage::Activate,
+                report.message.unwrap_or_default(),
+                report.log,
+                effects,
+            );
+        }
+        Some(_) => {}
+        None => {
+            let matches_current = state
+                .operation
+                .as_ref()
+                .and_then(|operation| operation.toplevel.as_deref())
+                == Some(current_toplevel.as_str());
+            if matches_current {
+                state.restart_required = restart_required;
+                enter_done(state, ctx, effects);
+            } else {
+                enter_failed(
+                    state,
+                    ctx,
+                    FailureStage::Activate,
+                    "The activation report is missing.".to_string(),
+                    Vec::new(),
+                    effects,
+                );
+            }
+        }
+    }
+}
+
+fn handle_rolling_back_report(
+    state: &mut State,
+    ctx: &Context,
+    report: Option<flake_updater_contracts::activation::ActivationReport>,
+    effects: &mut Vec<Effect>,
+) {
+    match report {
+        Some(report)
+            if matches!(
+                report.outcome,
+                Some(ActivationOutcome::Switched)
+                    | Some(ActivationOutcome::SwitchedWithFailures)
+                    | Some(ActivationOutcome::NextBoot)
+            ) =>
+        {
+            let target_revision = {
+                let Some(operation) = state.operation.as_mut() else {
+                    return;
+                };
+                operation.rolled_back = true;
+                operation.roll_back_available = false;
+                operation.target.revision.clone()
+            };
+            state.skipped_revision = Some(target_revision);
+            state.pending_boot = None;
+            state.restart_required = false;
+            enter_done(state, ctx, effects);
+            effects.push(Effect::RestartDaemon);
+        }
+        Some(report) if report.outcome == Some(ActivationOutcome::Failed) => {
+            enter_failed(
+                state,
+                ctx,
+                FailureStage::RollBack,
+                report.message.unwrap_or_default(),
+                report.log,
+                effects,
+            );
+        }
+        Some(_) => {}
+        None => {
+            enter_failed(
+                state,
+                ctx,
+                FailureStage::RollBack,
+                "The roll back report is missing.".to_string(),
+                Vec::new(),
+                effects,
+            );
+        }
+    }
+}
+
+fn handle_cleaning_report(
+    state: &mut State,
+    ctx: &Context,
+    report: Option<flake_updater_contracts::activation::ActivationReport>,
+    effects: &mut Vec<Effect>,
+) {
+    match report {
+        Some(report) if report.outcome == Some(ActivationOutcome::Cleaned) => {
+            finish_cleaning(
+                state,
+                ctx,
+                CleanupResult {
+                    removed: report.removed,
+                    freed: report.freed,
+                },
+                effects,
+            );
+        }
+        other => {
+            let message = other
+                .as_ref()
+                .and_then(|report| report.message.clone())
+                .unwrap_or_default();
+            let log = other.map(|report| report.log).unwrap_or_default();
+            enter_failed(state, ctx, FailureStage::Clean, message, log, effects);
+            effects.push(Effect::ReadGenerations);
+        }
+    }
+}
+
+fn handle_cleanup_progress(state: &mut State, text: String) -> Vec<Effect> {
+    if state.phase == Phase::Cleaning {
+        state.progress = Some(Progress { percent: 0, text });
+    }
+    Vec::new()
+}
+
+fn handle_cleanup_not_needed(state: &mut State, ctx: &Context) -> Vec<Effect> {
+    if state.phase != Phase::Cleaning {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    finish_cleaning(state, ctx, CleanupResult::default(), &mut effects);
+    effects
+}
+
+// --- Setup -------------------------------------------------------------
+
+fn handle_folders_found(state: &mut State, folders: Vec<String>) -> Vec<Effect> {
+    if state.phase == Phase::Setup {
+        state.setup.folders = folders;
+        state.setup.busy = false;
+    }
+    Vec::new()
+}
+
+fn handle_choose(
+    state: &mut State,
+    ctx: &Context,
+    path: String,
+    configuration: String,
+) -> Result<Vec<Effect>, InvalidAction> {
+    match state.phase {
+        Phase::Setup if !state.setup.busy => {
+            if ctx.preset && !path.is_empty() {
+                return Err(InvalidAction(Action::Setup));
+            }
+            state.setup.busy = true;
+            state.setup.error = None;
+            state.setup.path = path.clone();
+            Ok(vec![Effect::CheckFolder {
+                path,
+                configuration,
+            }])
+        }
+        Phase::Idle | Phase::Available | Phase::Blocked if !ctx.preset => {
+            state.phase = Phase::Setup;
+            state.setup = SetupState {
+                busy: true,
+                path: path.clone(),
+                ..Default::default()
+            };
+            Ok(vec![Effect::CheckFolder {
+                path,
+                configuration,
+            }])
+        }
+        _ => Err(InvalidAction(Action::Setup)),
+    }
+}
+
+fn handle_setup_checked(
+    state: &mut State,
+    ctx: &Context,
+    result: Result<SetupOutcome, SetupError>,
+) -> Vec<Effect> {
+    if state.phase != Phase::Setup {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    match result {
+        Ok(SetupOutcome::Ready(selection)) => {
+            state.selection = Some(selection);
+            state.target = None;
+            state.relation = Relation::Unchecked;
+            state.setup = SetupState::default();
+            state.phase = Phase::Idle;
+            push_check(state, ctx, &mut effects);
+        }
+        Ok(SetupOutcome::PickConfiguration { path, names }) => {
+            state.setup.busy = false;
+            state.setup.path = path;
+            state.setup.configurations = names;
+            state.setup.error = None;
+            maybe_hold(state, &mut effects);
+        }
+        Err(SetupError::Invalid(message)) => {
+            state.setup.busy = false;
+            state.setup.error = Some(message);
+            maybe_hold(state, &mut effects);
+        }
+        Err(SetupError::Offline(message)) => {
+            state.setup.busy = false;
+            if ctx.preset {
+                state.last_check_error = Some(message);
+                state.next_check = ctx.now + 900;
+            } else {
+                state.setup.error = Some(message);
+            }
+        }
+    }
+    effects
+}
+
+// --- Fullscreen and notifications ---------------------------------------
+
+fn handle_fullscreen(state: &mut State, fullscreen: Fullscreen) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    match (state.popup, fullscreen) {
+        // EnsureApp can run before any desktop exists (the daemon starts
+        // with default.target). Fall back to held so the existing held
+        // rules open it once a desktop actually answers, instead of
+        // leaving a "show" popup that nothing ever opened.
+        (Popup::Show, Fullscreen::NoDesktop) => {
+            state.popup = Popup::Held;
+            state.notified = false;
+        }
+        (Popup::Held, Fullscreen::Inactive) => {
+            state.popup = Popup::Show;
+            state.notified = false;
+            effects.push(Effect::OpenApp);
+        }
+        (Popup::Held, Fullscreen::Active | Fullscreen::NoDesktop) => {}
+        (Popup::Held, Fullscreen::Unknown) if !state.notified => {
+            let (title, body) = notify_text(state);
+            effects.push(Effect::Notify { title, body });
+            state.notified = true;
+        }
+        _ => {}
+    }
+    effects
+}
+
+fn handle_notification_clicked(state: &mut State) -> Vec<Effect> {
+    state.popup = Popup::Show;
+    state.focus = true;
+    state.notified = false;
+    vec![Effect::CloseNotification, Effect::OpenApp]
+}

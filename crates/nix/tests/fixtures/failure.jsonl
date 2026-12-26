@@ -1,0 +1,6 @@
+not a nix line at all
+@nix {"action":"start","fields":[],"id":1,"level":0,"parent":0,"text":"","type":112}
+@nix {"action":"stop","id":1}
+@nix also not json
+@nix {"action":"msg","level":0,"msg":"error: unable to download 'https://example.invalid/input.tar.gz': HTTP error 403"}
+@nix {"action":"msg","level":0,"msg":"error: program 'nix' failed with exit code 1"}

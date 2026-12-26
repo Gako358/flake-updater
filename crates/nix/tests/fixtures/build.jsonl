@@ -1,0 +1,21 @@
+not a nix line at all
+@nix {"action":"start","fields":[],"id":1,"level":0,"parent":0,"text":"","type":112}
+@nix this is not json
+@nix {"action":"bogus","id":99}
+@nix {"action":"result","fields":["oops"],"id":1,"type":105}
+@nix {"action":"stop","id":1}
+@nix {"action":"start","fields":[],"id":2,"level":0,"parent":0,"text":"","type":101}
+@nix {"action":"result","fields":[0,2000000,1,0],"id":2,"type":105}
+@nix {"action":"result","fields":[1000000,2000000,1,0],"id":2,"type":105}
+@nix {"action":"result","fields":[2000000,2000000,1,0],"id":2,"type":105}
+@nix {"action":"stop","id":2}
+@nix {"action":"start","fields":[],"id":3,"level":0,"parent":0,"text":"","type":104}
+@nix {"action":"result","fields":[0,2,1,0],"id":3,"type":105}
+@nix {"action":"start","fields":["/nix/store/abcdefghijklmnopqrstuvwxyz012345-hello-2.12.drv","",1,1],"id":4,"level":3,"parent":0,"text":"building hello","type":105}
+@nix {"action":"stop","id":4}
+@nix {"action":"result","fields":[1,2,1,0],"id":3,"type":105}
+@nix {"action":"start","fields":["/nix/store/bcdefghijklmnopqrstuvwxyz0123456a-world-1.0.drv","",1,1],"id":5,"level":3,"parent":0,"text":"building world","type":105}
+@nix {"action":"stop","id":5}
+@nix {"action":"result","fields":[2,2,1,0],"id":3,"type":105}
+@nix {"action":"stop","id":3}
+@nix {"action":"msg","level":4,"msg":"irrelevant informational message"}

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>flake-updater</vendor>
+  <vendor_url>https://github.com/Gako358/flake-updater</vendor_url>
+
+  <action id="io.github.gako358.FlakeUpdater.activate">
+    <description>Install a system update</description>
+    <message>Authentication is required to install the system update $(system)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.gako358.FlakeUpdater.roll-back">
+    <description>Restore the previous system</description>
+    <message>Authentication is required to restore the previous system $(system)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.gako358.FlakeUpdater.clean">
+    <description>Clean up old system generations</description>
+    <message>Authentication is required to delete $(remove) old system generations, keep $(keep), and remove unused packages</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

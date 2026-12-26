@@ -1,0 +1,25 @@
+[package]
+name = "flake-updater-nix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+name = "build"
+path = "tests/build.rs"
+
+[dependencies]
+flake-updater-contracts = { workspace = true }
+rustix = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

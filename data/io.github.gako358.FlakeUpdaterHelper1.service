@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.gako358.FlakeUpdaterHelper1
+Exec=/bin/false
+User=root
+SystemdService=flake-updater-helper.service
