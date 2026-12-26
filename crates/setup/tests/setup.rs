@@ -77,6 +77,7 @@ fn base_config(kind: TargetKind) -> Config {
         interval_minutes: 240,
         ui: Ui::Auto,
         keep_generations: 3,
+        review_updates: true,
     }
 }
 

@@ -10,6 +10,10 @@ fn default_keep() -> u32 {
     3
 }
 
+fn default_review_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TargetKind {
@@ -48,6 +52,8 @@ pub struct Config {
     pub ui: Ui,
     #[serde(default = "default_keep")]
     pub keep_generations: u32,
+    #[serde(default = "default_review_updates")]
+    pub review_updates: bool,
 }
 
 #[derive(Debug)]
@@ -189,7 +195,16 @@ mod tests {
         assert_eq!(config.interval_minutes, 240);
         assert_eq!(config.keep_generations, 3);
         assert_eq!(config.ui, Ui::Auto);
+        assert!(config.review_updates);
         assert!(!config.preset());
+    }
+
+    #[test]
+    fn review_updates_defaults_to_true_and_can_be_turned_off() {
+        let config = Config::from_json(r#"{"kind":"nixos"}"#).unwrap();
+        assert!(config.review_updates);
+        let config = Config::from_json(r#"{"kind":"nixos","review_updates":false}"#).unwrap();
+        assert!(!config.review_updates);
     }
 
     #[test]

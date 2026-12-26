@@ -6,6 +6,14 @@ pub const NO_AGENT_REFUSAL: &str = "No password dialog is available in this sess
 pub const PASSWORD_NEEDED_MESSAGE: &str =
     "No password dialog is running in this session. Choose Continue and type your password here.";
 pub const UNKNOWN_REVISION_MESSAGE: &str = "The running system matches no known commit. Install the newest version once, and new commits are found from then on. Changes that are not on the remote are replaced.";
+pub const METERED_DETAIL: &str = "Metered connection.";
+
+pub fn battery_detail(percent: Option<u8>) -> String {
+    match percent {
+        Some(percent) => format!("On battery, {percent}%."),
+        None => "On battery.".to_string(),
+    }
+}
 
 pub fn plural_word(n: u32, word: &str) -> String {
     if n == 1 {

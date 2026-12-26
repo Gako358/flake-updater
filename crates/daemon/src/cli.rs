@@ -39,6 +39,16 @@ pub enum Command {
     Show,
     Test,
     Switch,
+    /// Install the finished, reviewed build.
+    Install {
+        #[arg(long = "at-boot")]
+        at_boot: bool,
+    },
+    /// Read the last 50 finished updates, switches and roll backs.
+    History {
+        #[arg(long)]
+        json: bool,
+    },
     Clean {
         #[arg(long, value_parser = keep_value_parser())]
         keep: Option<u32>,
@@ -149,6 +159,24 @@ mod tests {
     fn test_and_switch_parse() {
         assert_eq!(parse(&["test"]), Command::Test);
         assert_eq!(parse(&["switch"]), Command::Switch);
+    }
+
+    #[test]
+    fn install_parses_with_and_without_at_boot() {
+        assert_eq!(parse(&["install"]), Command::Install { at_boot: false });
+        assert_eq!(
+            parse(&["install", "--at-boot"]),
+            Command::Install { at_boot: true }
+        );
+    }
+
+    #[test]
+    fn history_json_flag_is_optional() {
+        assert_eq!(parse(&["history"]), Command::History { json: false });
+        assert_eq!(
+            parse(&["history", "--json"]),
+            Command::History { json: true }
+        );
     }
 
     #[test]

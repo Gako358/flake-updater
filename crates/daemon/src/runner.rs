@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use flake_updater_activation::{ActivationError, Activator};
 use flake_updater_contracts::activation::{ActivationKind, ActivationState};
-use flake_updater_contracts::config::{Config, Selection, Ui};
+use flake_updater_contracts::config::{Config, Selection, TargetKind, Ui};
 use flake_updater_contracts::state::{
     ActivationRecord, BuildFailure, BuildOutcome, CheckReport, Context, Effect, Event, Fullscreen,
     LocalSource, Operation, Search,
@@ -86,8 +86,9 @@ pub fn dispatch(
         Effect::Activate {
             operation_id,
             toplevel,
+            at_boot,
         } => {
-            tokio::spawn(activate(shared, operation_id, toplevel, events));
+            tokio::spawn(activate(shared, operation_id, toplevel, at_boot, events));
         }
         Effect::RollBack {
             operation_id,
@@ -133,10 +134,7 @@ pub fn dispatch(
             // after state has already been persisted.
         }
         Effect::ReadGenerations => {
-            tokio::task::spawn_blocking(move || {
-                flake_updater_nix::generations(&shared.paths, shared.config.kind).ok()
-            })
-            .then_send(events, Event::GenerationsRead);
+            tokio::spawn(read_generations(shared, events));
         }
         Effect::Clean { operation_id, keep } => {
             tokio::spawn(clean(shared, operation_id, keep, events));
@@ -154,7 +152,30 @@ pub fn dispatch(
         } => {
             tokio::spawn(check_folder_effect(shared, path, configuration, events));
         }
+        Effect::RecordHistory(entry) => {
+            let path = crate::history::history_path(&shared.state_dir);
+            if let Err(error) = crate::history::record(&path, *entry) {
+                eprintln!("flake-updater: failed to record history: {error}");
+            }
+        }
     }
+}
+
+/// Also sends `Event::ProfileRead`: the profile, not only the generation
+/// list, must be re-read whenever generations are, so a lasting roll back
+/// offer can notice the system profile changing on its own.
+async fn read_generations(shared: Arc<Shared>, events: mpsc::UnboundedSender<Event>) {
+    let paths = shared.paths.clone();
+    let kind = shared.config.kind;
+    let (generations, profile) = tokio::task::spawn_blocking(move || {
+        let generations = flake_updater_nix::generations(&paths, kind).ok();
+        let profile = flake_updater_nix::profile_toplevel(&paths, kind);
+        (generations, profile)
+    })
+    .await
+    .unwrap_or((None, None));
+    let _ = events.send(Event::GenerationsRead(generations));
+    let _ = events.send(Event::ProfileRead(profile));
 }
 
 /// Removes the build out-link so a stale pin never outlives its build.
@@ -568,9 +589,18 @@ async fn activate(
     shared: Arc<Shared>,
     operation_id: String,
     toplevel: String,
+    at_boot: bool,
     events: mpsc::UnboundedSender<Event>,
 ) {
-    match shared.activator.activate(&operation_id, &toplevel).await {
+    let result = if at_boot {
+        shared
+            .activator
+            .activate_at_boot(&operation_id, &toplevel)
+            .await
+    } else {
+        shared.activator.activate(&operation_id, &toplevel).await
+    };
+    match result {
         Ok(()) => {
             let _ = events.send(Event::ActivationStarted);
             run_poll(shared, operation_id, events, true).await;
@@ -629,11 +659,18 @@ async fn poll_activation(
 }
 
 fn send_refusal(events: &mpsc::UnboundedSender<Event>, error: ActivationError) {
-    let no_agent = matches!(error, ActivationError::NoAgent(_));
-    let _ = events.send(Event::ActivationRefused {
-        message: error.to_string(),
-        no_agent,
-    });
+    match error {
+        ActivationError::NoRollBack(message) => {
+            let _ = events.send(Event::RollBackUnavailable { message });
+        }
+        other => {
+            let no_agent = matches!(other, ActivationError::NoAgent(_));
+            let _ = events.send(Event::ActivationRefused {
+                message: other.to_string(),
+                no_agent,
+            });
+        }
+    }
 }
 
 /// How long a missing report is tolerated right after a fresh start, before
@@ -707,11 +744,14 @@ async fn report_finished(
     })
     .await
     .unwrap_or_default();
-    let paths = shared.paths.clone();
-    let restart_required =
+    let restart_required = if kind == TargetKind::Nixos {
+        let paths = shared.paths.clone();
         tokio::task::spawn_blocking(move || flake_updater_nix::restart_required(&paths))
             .await
-            .unwrap_or(false);
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let _ = events.send(Event::ActivationReported {
         report,
         current_toplevel,
@@ -885,6 +925,199 @@ mod tests {
     /// indicates Hyprland or anything else.
     async fn sandbox_has_no_desktop(session: &zbus::Connection) -> bool {
         flake_updater_desktop::desktop(session).await.kind == DesktopKind::None
+    }
+
+    async fn shared_with_paths_and_kind(
+        session: zbus::Connection,
+        dir: &Path,
+        paths: SystemPaths,
+        kind: TargetKind,
+    ) -> Arc<Shared> {
+        let config_json = match kind {
+            TargetKind::Nixos => r#"{"kind":"nixos"}"#,
+            TargetKind::HomeManager => r#"{"kind":"home-manager"}"#,
+        };
+        Arc::new(Shared {
+            tools: NixTools::default(),
+            paths,
+            places: Places {
+                home: dir.to_path_buf(),
+                etc_nixos: dir.join("etc-nixos"),
+            },
+            activator: Activator::System,
+            config: Config::from_json(config_json).unwrap(),
+            state_dir: dir.to_path_buf(),
+            session: session.clone(),
+            notifier: Arc::new(Notifier::new(&session).await.unwrap()),
+            cancel: Mutex::new(None),
+            last_notification_token: Mutex::new(None),
+            pending_notification: Mutex::new(None),
+        })
+    }
+
+    /// `current_system` and `booted_system` with a different kernel symlink
+    /// each, so `restart_required` reports `true`.
+    fn mismatched_kernel_paths(dir: &Path) -> SystemPaths {
+        let current = dir.join("current-system");
+        let booted = dir.join("booted-system");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&booted).unwrap();
+        let kernel_a = dir.join("kernel-a");
+        let kernel_b = dir.join("kernel-b");
+        std::fs::write(&kernel_a, b"a").unwrap();
+        std::fs::write(&kernel_b, b"b").unwrap();
+        for component in ["kernel", "initrd", "kernel-modules"] {
+            std::os::unix::fs::symlink(&kernel_a, booted.join(component)).unwrap();
+            std::os::unix::fs::symlink(&kernel_b, current.join(component)).unwrap();
+        }
+        SystemPaths {
+            current_system: current,
+            booted_system: booted,
+            ..SystemPaths::detect(dir)
+        }
+    }
+
+    #[tokio::test]
+    async fn report_finished_reports_a_restart_only_for_nixos() {
+        let Some(session) = session_for_test().await else {
+            return;
+        };
+        let n = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "flake-updater-runner-restart-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = mismatched_kernel_paths(&dir);
+
+        let nixos =
+            shared_with_paths_and_kind(session.clone(), &dir, paths.clone(), TargetKind::Nixos)
+                .await;
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        report_finished(&nixos, None, &events_tx).await;
+        let Event::ActivationReported {
+            restart_required, ..
+        } = events_rx.try_recv().unwrap()
+        else {
+            panic!("expected ActivationReported");
+        };
+        assert!(
+            restart_required,
+            "a differing kernel on NixOS must report a restart"
+        );
+
+        let home = shared_with_paths_and_kind(session, &dir, paths, TargetKind::HomeManager).await;
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        report_finished(&home, None, &events_tx).await;
+        let Event::ActivationReported {
+            restart_required, ..
+        } = events_rx.try_recv().unwrap()
+        else {
+            panic!("expected ActivationReported");
+        };
+        assert!(
+            !restart_required,
+            "Home Manager must never report a restart"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn send_refusal_maps_no_roll_back_to_roll_back_unavailable() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+        send_refusal(&events_tx, ActivationError::NoRollBack("gone".to_string()));
+
+        assert_eq!(
+            events_rx.try_recv(),
+            Ok(Event::RollBackUnavailable {
+                message: "gone".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn send_refusal_keeps_other_errors_as_activation_refused() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+        send_refusal(&events_tx, ActivationError::Refused("no".to_string()));
+
+        assert_eq!(
+            events_rx.try_recv(),
+            Ok(Event::ActivationRefused {
+                message: "no".to_string(),
+                no_agent: false
+            })
+        );
+    }
+
+    fn sample_history_entry() -> flake_updater_contracts::history::HistoryEntry {
+        flake_updater_contracts::history::HistoryEntry {
+            id: "0123456789abcdef0123456789abcdef".to_string(),
+            time: 1_700_000_000,
+            kind: flake_updater_contracts::history::HistoryKind::Update,
+            result: flake_updater_contracts::history::HistoryResult::Installed,
+            summary: flake_updater_contracts::status::Summary {
+                old_revision: Some("abc1234".to_string()),
+                new_revision: "def5678".to_string(),
+                commits: Vec::new(),
+                commits_total: 0,
+                closure: None,
+                downloaded_bytes: 0,
+                failed_units: Vec::new(),
+                cleanup: None,
+            },
+            error: None,
+        }
+    }
+
+    fn empty_context() -> Context {
+        Context {
+            now: 0,
+            tomorrow: 0,
+            boot_id: "boot-1".to_string(),
+            fresh_id: "fresh-1".to_string(),
+            interval_seconds: 60,
+            ui: Ui::Gtk,
+            kind: flake_updater_contracts::config::TargetKind::Nixos,
+            preset: false,
+            review: false,
+            selection_valid: false,
+        }
+    }
+
+    /// `RecordHistory` must run synchronously in `dispatch`, so the file
+    /// already has the entry the moment `dispatch` returns, with no
+    /// `.await` needed in between.
+    #[tokio::test]
+    async fn record_history_has_written_the_file_once_dispatch_returns() {
+        let Some(session) = session_for_test().await else {
+            return;
+        };
+        let n = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "flake-updater-runner-history-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = shared_with_tools(session, &dir, NixTools::default()).await;
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let entry = sample_history_entry();
+
+        dispatch(
+            Effect::RecordHistory(Box::new(entry.clone())),
+            Arc::clone(&shared),
+            Snapshot::default(),
+            empty_context(),
+            events_tx,
+        );
+
+        let path = crate::history::history_path(&dir);
+        let saved = crate::history::load(&path).entries;
+        assert_eq!(saved, vec![entry]);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
