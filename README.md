@@ -124,6 +124,8 @@ If you later want to change the folder, use `flake-updater setup` or the "Change
 - The exact content of a local switch: after a reboot the system can be called up to date despite uncommitted changes, or the pushed commit can be offered once more.
 - A full fetch of the repository, repeated after every boot.
 - The commit a system without a clean revision was built from, searched for again after every boot.
+- The roll back record, kept separately in `/var/lib/flake-updater`. Without it, "Roll back" either disappears or, if pressed, says the roll back is no longer available without changing anything.
+- The update history. "History" then starts empty again.
 
 **Unknown running commit:** When the daemon starts, it identifies which commit your running system came from. If the commit cannot be determined, the updater stays quiet. It offers to install the newest version once; after that, new commits are detected normally. This can happen if your system was built from a dirty tree or from a commit older than the check can find.
 
@@ -146,6 +148,7 @@ services.flake-updater.settings.flakeDir = "path/inside/checkout" or null [defau
 services.flake-updater.settings.branch = "main" or null [default: null]
 services.flake-updater.settings.intervalMinutes = 5 to 10080 [default: 240]
 services.flake-updater.settings.keepGenerations = 2 to 99 [default: 3]
+services.flake-updater.settings.reviewUpdates = true or false [default: true]
 services.flake-updater.settings.ui = "auto" or "gtk" or "panel" [default: "auto"]
 ```
 
@@ -176,6 +179,16 @@ The daemon checks shortly after login and every 4 hours (or your configured inte
 
 A progress popup shows "Updating" with live progress. If the build takes a while, you can close the popup; the update continues in the background. If the update is building, you can cancel it.
 
+### Review before installing
+
+Once "Update now" finishes building, the update stops at "Ready to install" and shows the package diff, the size change, and whether a restart is needed. On Home Manager, no restart is ever needed. Choose "Install now", "Install at next boot" (NixOS only), or "Later" with the same three delays as the first popup. If your checkout has local changes, "Test changes" and "Switch to changes" stay available too, and "Switch to changes" skips this step. New commits on the remote drop the finished build; the normal update offer then returns.
+
+Turn the review step off with `services.flake-updater.settings.reviewUpdates = false;` (on by default); an update then installs directly once it is built, as it always did.
+
+### Battery and metered connections
+
+Next to an update offer, a warning line shows if you are on battery (with the percentage, when known) or on a metered connection. It never removes or disables a button, and a running build keeps going if you unplug the charger. The warning is left out when the information is unavailable. Metered detection needs NetworkManager.
+
 ### Blockers
 
 If your checkout has uncommitted changes, is on a different branch than the remote, or has commits not on the remote, the popup explains what is wrong and offers "Check again". You must fix the checkout before the update can proceed. The updater never modifies your files.
@@ -192,6 +205,14 @@ If the kernel, initrd or kernel modules changed, you can "Restart now" or "Later
 
 If anything went wrong, an error message appears with "Retry" and "Roll back". Retry attempts the same update again. Roll back restores the previous system.
 
+### Roll back
+
+"Roll back" appears after every successful update or local switch that installed something, and stays available: it survives closing the popup, a passed test, starting another update, a daemon restart, and a reboot. It goes one step back only, to the system you had before. The offer ends when the next update or switch is installed, after a roll back, or when the system was changed another way, for example by running `nixos-rebuild` or `home-manager switch` yourself. A roll back that needs a restart offers "Restart now" or "Later".
+
+### History
+
+"History" shows the last 50 updates, local switches and roll backs, newest first, including failed ones, with date, result, old and new commit, the package diff and size change, and the error if it failed. It is read-only, and available in both interfaces and from the command line with `flake-updater history [--json]`.
+
 ### Commands
 
 ```
@@ -203,6 +224,8 @@ flake-updater check                     Check for updates (same as invoke check)
 flake-updater update                    Start an update (same as invoke update)
 flake-updater test                      Test local changes (same as invoke test)
 flake-updater switch                    Switch to local changes (same as invoke switch)
+flake-updater install [--at-boot]       Install a build that is ready for review (same as invoke install or install-at-boot)
+flake-updater history [--json]          Show the update, switch and roll back history, or JSON
 flake-updater show                      Open the popup (same as invoke show)
 flake-updater setup [--configuration NAME] [--] [PATH]  Set up the folder
 flake-updater update [--clean N]        Update with cleanup, keeping N generations
@@ -361,7 +384,7 @@ Cleanup removed the generations, but switch-to-configuration boot failed. The ge
 
 ### Rollback does not work
 
-Roll back sets the profile back to the system from before the update and switches to it. It needs your password. If the rollback record is missing or corrupted, rollback is not available. Rebuilding your system from your flake is the fallback.
+Roll back sets the profile back to the system from before the update and switches to it. On NixOS it needs your password; on Home Manager it acts at once, since there is no password prompt, so going back from an unwanted roll back there means running `home-manager switch` yourself. The helper itself checks that the system was not changed another way, both before asking for the password and again when it runs. If that check fails, or the rollback record is missing or corrupted (for example after the root partition was wiped), "Roll back" says it is no longer available and nothing is changed. Rebuilding your system from your flake is the fallback.
 
 ## License
 
