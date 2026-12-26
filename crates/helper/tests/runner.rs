@@ -152,6 +152,7 @@ impl Sandbox {
             nix_env,
             nix_store,
             run_dir: dir.path().join("run"),
+            state_dir: dir.path().join("state"),
             gcroots_dir: dir.path().join("gcroots"),
             system_profile: dir.path().join("profiles/system"),
             current_system_link: dir.path().join("run/current-system"),
@@ -236,7 +237,7 @@ impl Sandbox {
     }
 
     fn rollback_json(&self) -> serde_json::Value {
-        let text = std::fs::read_to_string(self.tools.run_dir.join("rollback.json")).unwrap();
+        let text = std::fs::read_to_string(self.tools.state_dir.join("rollback.json")).unwrap();
         serde_json::from_str(&text).unwrap()
     }
 }
@@ -601,6 +602,358 @@ fn roll_back_fails_when_the_record_belongs_to_another_uid() {
 
     let report = runner::roll_back(&sandbox.tools, "1723456789abcdef0123456789abcdef", 2000);
     assert_eq!(report.outcome, Some(ActivationOutcome::Failed));
+}
+
+// --- Continuing a rollback record, activate_at_boot and the legacy fallback ---
+
+/// A switch script that fails if invoked with `switch`: only `check` and
+/// `boot` succeed, so a test can prove a caller never requests `switch`.
+fn switch_script_boot_only() -> String {
+    r#"
+case "$1" in
+  check) exit 0 ;;
+  boot) exit 0 ;;
+  switch) echo "switch must not be called" >&2; exit 1 ;;
+esac
+exit 1
+"#
+    .to_string()
+}
+
+#[test]
+fn two_failed_sets_of_the_same_target_in_a_row_both_report_profile_changed_false() {
+    let mut sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(0, "", 0));
+    setup(&sandbox, &old);
+    let new = sandbox.toplevel("new", &switch_script(0, "", 0));
+    sandbox.nix_env_script(NIX_ENV_SET_FAILS);
+
+    let first = runner::activate(
+        &sandbox.tools,
+        "8023456789abcdef0123456789abcdef",
+        1000,
+        &new,
+    );
+    assert_eq!(first.outcome, Some(ActivationOutcome::Failed));
+    assert!(!first.profile_changed);
+
+    // The profile never moved after the first attempt either, so a
+    // continuation decided only by the record's own toplevel matching the
+    // (unchanged) current profile would wrongly report this as diverged.
+    let second = runner::activate(
+        &sandbox.tools,
+        "8123456789abcdef0123456789abcdef",
+        1000,
+        &new,
+    );
+    assert_eq!(second.outcome, Some(ActivationOutcome::Failed));
+    assert!(!second.profile_changed);
+}
+
+#[test]
+fn roll_back_from_a_to_b_restores_a_and_a_second_roll_back_is_a_no_op() {
+    let sandbox = Sandbox::new();
+    let a = sandbox.toplevel("a", &switch_script(0, "", 0));
+    setup(&sandbox, &a);
+    let b = sandbox.toplevel("b", &switch_script(0, "", 0));
+
+    let activate_report =
+        runner::activate(&sandbox.tools, "6023456789abcdef0123456789abcdef", 1000, &b);
+    assert_eq!(activate_report.outcome, Some(ActivationOutcome::Switched));
+    assert_eq!(sandbox.rollback_json()["settled"], true);
+
+    let first = runner::roll_back(&sandbox.tools, "6123456789abcdef0123456789abcdef", 1000);
+    assert_eq!(first.outcome, Some(ActivationOutcome::Switched));
+    assert_eq!(first.toplevel, a);
+    assert_eq!(
+        std::fs::canonicalize(&sandbox.tools.system_profile)
+            .unwrap()
+            .to_str(),
+        Some(a.as_str())
+    );
+
+    let second = runner::roll_back(&sandbox.tools, "6223456789abcdef0123456789abcdef", 1000);
+    assert_eq!(second.outcome, Some(ActivationOutcome::Switched));
+    assert_eq!(second.toplevel, a);
+    assert_eq!(
+        std::fs::canonicalize(&sandbox.tools.system_profile)
+            .unwrap()
+            .to_str(),
+        Some(a.as_str())
+    );
+}
+
+#[test]
+fn roll_back_after_b_and_c_both_fail_restores_a() {
+    let sandbox = Sandbox::new();
+    let a = sandbox.toplevel("a", &switch_script(0, "", 0));
+    setup(&sandbox, &a);
+    let b = sandbox.toplevel("b", &switch_script(0, "", 1));
+    let c = sandbox.toplevel("c", &switch_script(0, "", 1));
+
+    let activate_b = runner::activate(&sandbox.tools, "6323456789abcdef0123456789abcdef", 1000, &b);
+    assert_eq!(activate_b.outcome, Some(ActivationOutcome::Failed));
+    let activate_c = runner::activate(&sandbox.tools, "6423456789abcdef0123456789abcdef", 1000, &c);
+    assert_eq!(activate_c.outcome, Some(ActivationOutcome::Failed));
+    let record = sandbox.rollback_json();
+    assert_eq!(record["toplevel"], a);
+
+    let roll_back = runner::roll_back(&sandbox.tools, "6523456789abcdef0123456789abcdef", 1000);
+    assert_eq!(roll_back.outcome, Some(ActivationOutcome::Switched));
+    assert_eq!(roll_back.toplevel, a);
+}
+
+#[test]
+fn roll_back_is_refused_after_the_profile_was_changed_another_way() {
+    let sandbox = Sandbox::new();
+    let a = sandbox.toplevel("a", &switch_script(0, "", 0));
+    setup(&sandbox, &a);
+    let b = sandbox.toplevel("b", &switch_script(0, "", 0));
+    let activate_b = runner::activate(&sandbox.tools, "6623456789abcdef0123456789abcdef", 1000, &b);
+    assert_eq!(activate_b.outcome, Some(ActivationOutcome::Switched));
+
+    let e = sandbox.toplevel("e", &switch_script(0, "", 0));
+    sandbox.set_profile(&e);
+
+    let report = runner::roll_back(&sandbox.tools, "6723456789abcdef0123456789abcdef", 1000);
+
+    assert_eq!(report.outcome, Some(ActivationOutcome::Failed));
+    assert_eq!(
+        report.message.as_deref(),
+        Some("The system was changed in another way.")
+    );
+    assert_eq!(
+        std::fs::canonicalize(&sandbox.tools.system_profile)
+            .unwrap()
+            .to_str(),
+        Some(e.as_str())
+    );
+}
+
+#[test]
+fn a_record_is_replaced_when_the_profile_changed_externally_before_the_next_install() {
+    let mut sandbox = Sandbox::new();
+    let a = sandbox.toplevel("a", &switch_script(0, "", 0));
+    setup(&sandbox, &a);
+    let b = sandbox.toplevel("b", &switch_script(0, "", 1));
+    let activate_b = runner::activate(&sandbox.tools, "6823456789abcdef0123456789abcdef", 1000, &b);
+    assert_eq!(activate_b.outcome, Some(ActivationOutcome::Failed));
+    let record = sandbox.rollback_json();
+    assert_eq!(record["toplevel"], a);
+
+    let e = sandbox.toplevel("e", &switch_script(0, "", 0));
+    sandbox.set_profile(&e);
+
+    let f = sandbox.toplevel("f", &switch_script(0, "", 0));
+    sandbox.nix_env_script(NIX_ENV_SET_FAILS);
+    let activate_f = runner::activate(&sandbox.tools, "6923456789abcdef0123456789abcdef", 1000, &f);
+
+    assert_eq!(activate_f.outcome, Some(ActivationOutcome::Failed));
+    // The profile was never touched by this attempt: `nix-env --set` was
+    // made to fail outright, and this is a fresh record (the old one was
+    // not continued), so `profile_changed` must stay false.
+    assert!(!activate_f.profile_changed);
+    let new_record = sandbox.rollback_json();
+    assert_eq!(new_record["toplevel"], e);
+}
+
+#[test]
+fn a_roll_back_whose_set_fails_leaves_settled_unchanged_and_allows_a_retry() {
+    let mut sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(0, "", 0));
+    setup(&sandbox, &old);
+    let broken = sandbox.toplevel("broken", &switch_script(0, "", 1));
+    let activate_report = runner::activate(
+        &sandbox.tools,
+        "7023456789abcdef0123456789abcdef",
+        1000,
+        &broken,
+    );
+    assert_eq!(activate_report.outcome, Some(ActivationOutcome::Failed));
+    assert_eq!(sandbox.rollback_json()["settled"], false);
+
+    sandbox.nix_env_script(NIX_ENV_SET_FAILS);
+    let first_roll_back =
+        runner::roll_back(&sandbox.tools, "7123456789abcdef0123456789abcdef", 1000);
+    assert_eq!(first_roll_back.outcome, Some(ActivationOutcome::Failed));
+    assert_eq!(sandbox.rollback_json()["settled"], false);
+
+    sandbox.nix_env_script(NIX_ENV_OK);
+    let second_roll_back =
+        runner::roll_back(&sandbox.tools, "7223456789abcdef0123456789abcdef", 1000);
+    assert_eq!(second_roll_back.outcome, Some(ActivationOutcome::Switched));
+    assert_eq!(second_roll_back.toplevel, old);
+    assert_eq!(sandbox.rollback_json()["settled"], true);
+}
+
+#[test]
+fn activate_at_boot_always_uses_boot_mode_and_reports_next_boot() {
+    let sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(0, "", 0));
+    setup(&sandbox, &old);
+    // `check` succeeds, which would normally select mode `switch`; the
+    // target's own script fails if `switch` is ever called.
+    let new = sandbox.toplevel("new", &switch_script_boot_only());
+
+    let report = runner::activate_at_boot(
+        &sandbox.tools,
+        "7323456789abcdef0123456789abcdef",
+        1000,
+        &new,
+    );
+
+    assert_eq!(report.outcome, Some(ActivationOutcome::NextBoot));
+    assert!(report.profile_changed);
+}
+
+#[test]
+fn activate_at_boot_lock_contention_changes_nothing() {
+    let sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(1, "Could not acquire lock", 0));
+    setup(&sandbox, &old);
+    let new = sandbox.toplevel("new", &switch_script(1, "Could not acquire lock", 0));
+
+    let report = runner::activate_at_boot(
+        &sandbox.tools,
+        "7423456789abcdef0123456789abcdef",
+        1000,
+        &new,
+    );
+
+    assert_eq!(report.outcome, Some(ActivationOutcome::Failed));
+    assert!(!report.profile_changed);
+    assert_eq!(
+        std::fs::canonicalize(&sandbox.tools.system_profile)
+            .unwrap()
+            .to_str(),
+        Some(old.as_str())
+    );
+}
+
+#[test]
+fn a_legacy_run_only_record_without_attempted_is_continued_and_still_allows_roll_back_after_a_failed_install()
+ {
+    let mut sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(0, "", 0));
+    setup(&sandbox, &old);
+    // A record left behind by a helper from before `state_dir` existed:
+    // only in the old `/run` location, unsettled, without the new
+    // `attempted` field.
+    std::fs::create_dir_all(&sandbox.tools.run_dir).unwrap();
+    std::fs::write(
+        sandbox.tools.run_dir.join("rollback.json"),
+        serde_json::json!({
+            "operation_id": "7523456789abcdef0123456789abcdef",
+            "uid": 1000,
+            "toplevel": old,
+            "settled": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let next = sandbox.toplevel("next", &switch_script(0, "", 0));
+    sandbox.nix_env_script(NIX_ENV_SET_FAILS);
+    let install = runner::activate(
+        &sandbox.tools,
+        "7623456789abcdef0123456789abcdef",
+        1000,
+        &next,
+    );
+    assert_eq!(install.outcome, Some(ActivationOutcome::Failed));
+
+    // The missing `attempted` field reads as empty (unknown), so the
+    // legacy record is continued: the current profile is added first,
+    // then the new system, in that order.
+    let continued = sandbox.rollback_json();
+    assert_eq!(continued["toplevel"], old);
+    assert_eq!(continued["attempted"], serde_json::json!([old, next]));
+
+    sandbox.nix_env_script(NIX_ENV_OK);
+    let roll_back = runner::roll_back(&sandbox.tools, "7723456789abcdef0123456789abcdef", 1000);
+
+    assert_eq!(roll_back.outcome, Some(ActivationOutcome::Switched));
+    assert_eq!(roll_back.toplevel, old);
+}
+
+#[test]
+fn the_state_directory_is_created_with_mode_0700() {
+    let sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(0, "", 0));
+    setup(&sandbox, &old);
+    let new = sandbox.toplevel("new", &switch_script(0, "", 0));
+
+    runner::activate(
+        &sandbox.tools,
+        "7823456789abcdef0123456789abcdef",
+        1000,
+        &new,
+    );
+
+    let mode = std::fs::metadata(&sandbox.tools.state_dir)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn write_rollback_refuses_a_symlinked_state_directory() {
+    let sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(0, "", 0));
+    setup(&sandbox, &old);
+    let new = sandbox.toplevel("new", &switch_script(0, "", 0));
+
+    // Pre-created before the runner's first write, as an attacker might.
+    let elsewhere = sandbox.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, &sandbox.tools.state_dir).unwrap();
+
+    let report = runner::activate(
+        &sandbox.tools,
+        "7923456789abcdef0123456789abcdef",
+        1000,
+        &new,
+    );
+
+    assert_eq!(report.outcome, Some(ActivationOutcome::Failed));
+    assert!(!report.profile_changed);
+    assert_eq!(
+        std::fs::canonicalize(&sandbox.tools.system_profile)
+            .unwrap()
+            .to_str(),
+        Some(old.as_str())
+    );
+    assert!(!elsewhere.join("rollback.json").exists());
+}
+
+#[test]
+fn write_rollback_restores_mode_0700_on_an_existing_state_directory() {
+    let sandbox = Sandbox::new();
+    let old = sandbox.toplevel("old", &switch_script(0, "", 0));
+    setup(&sandbox, &old);
+    let new = sandbox.toplevel("new", &switch_script(0, "", 0));
+
+    std::fs::create_dir_all(&sandbox.tools.state_dir).unwrap();
+    let mut perms = std::fs::metadata(&sandbox.tools.state_dir)
+        .unwrap()
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&sandbox.tools.state_dir, perms).unwrap();
+
+    let report = runner::activate(
+        &sandbox.tools,
+        "8423456789abcdef0123456789abcdef",
+        1000,
+        &new,
+    );
+
+    assert_eq!(report.outcome, Some(ActivationOutcome::Switched));
+    let mode = std::fs::metadata(&sandbox.tools.state_dir)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 // --- Clean ---

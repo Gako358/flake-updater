@@ -6,7 +6,8 @@
 //! the command line, the environment or D-Bus.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -30,6 +31,10 @@ pub(crate) struct Tools {
     pub(crate) nix_env: PathBuf,
     pub(crate) nix_store: PathBuf,
     pub(crate) run_dir: PathBuf,
+    /// Where the rollback record is kept: `/var/lib/flake-updater` in
+    /// production, so it survives a reboot (unlike `run_dir`, which is
+    /// `/run` and does not).
+    pub(crate) state_dir: PathBuf,
     pub(crate) gcroots_dir: PathBuf,
     pub(crate) system_profile: PathBuf,
     pub(crate) current_system_link: PathBuf,
@@ -57,6 +62,7 @@ impl Tools {
             nix_env: PathBuf::from("nix-env"),
             nix_store: PathBuf::from("nix-store"),
             run_dir: PathBuf::from("/run/flake-updater-helper"),
+            state_dir: PathBuf::from("/var/lib/flake-updater"),
             gcroots_dir: PathBuf::from("/nix/var/nix/gcroots"),
             system_profile: PathBuf::from("/nix/var/nix/profiles/system"),
             current_system_link: PathBuf::from("/run/current-system"),
@@ -74,6 +80,11 @@ pub(crate) struct RollbackRecord {
     pub(crate) uid: u32,
     pub(crate) toplevel: String,
     pub(crate) settled: bool,
+    /// Systems installed since `toplevel` was recorded. Empty means
+    /// unknown, not "none": a record read from an older format without
+    /// this field is treated the same as one that is always safe to
+    /// continue or roll back. See [`can_continue`] and [`can_roll_back`].
+    pub(crate) attempted: Vec<String>,
 }
 
 pub(crate) fn activate(
@@ -81,6 +92,28 @@ pub(crate) fn activate(
     operation_id: &str,
     uid: u32,
     toplevel: &str,
+) -> ActivationReport {
+    activate_impl(tools, operation_id, uid, toplevel, false)
+}
+
+/// Like [`activate`], but always finishes in `boot` mode, so the new
+/// system only becomes the boot default and is never switched into live.
+/// `check` still runs first, to detect lock contention.
+pub(crate) fn activate_at_boot(
+    tools: &Tools,
+    operation_id: &str,
+    uid: u32,
+    toplevel: &str,
+) -> ActivationReport {
+    activate_impl(tools, operation_id, uid, toplevel, true)
+}
+
+fn activate_impl(
+    tools: &Tools,
+    operation_id: &str,
+    uid: u32,
+    toplevel: &str,
+    force_boot: bool,
 ) -> ActivationReport {
     cleanup_old_reports(tools, operation_id);
     let mut report = base_report(
@@ -140,25 +173,28 @@ pub(crate) fn activate(
             &check_output,
         );
     }
-    let mode = if check_code == Some(0) {
+    let mode = if force_boot {
+        "boot"
+    } else if check_code == Some(0) {
         "switch"
     } else {
         "boot"
     };
 
-    let (previous_toplevel, already_diverged) = match record_rollback(tools, operation_id, uid) {
-        Ok(result) => result,
-        Err(error) => {
-            return finalize(
-                tools,
-                report,
-                ActivationOutcome::Failed,
-                Some(format!("Could not record the rollback target: {error}")),
-                None,
-                "",
-            );
-        }
-    };
+    let (previous_toplevel, already_diverged) =
+        match record_rollback(tools, operation_id, uid, toplevel) {
+            Ok(result) => result,
+            Err(error) => {
+                return finalize(
+                    tools,
+                    report,
+                    ActivationOutcome::Failed,
+                    Some(format!("Could not record the rollback target: {error}")),
+                    None,
+                    "",
+                );
+            }
+        };
     report.previous_toplevel = Some(previous_toplevel);
     // An unsettled record already existed: the system already differs from
     // the last working one, whatever happens to this attempt's own switch.
@@ -219,6 +255,16 @@ pub(crate) fn roll_back(tools: &Tools, operation_id: &str, uid: u32) -> Activati
             report,
             ActivationOutcome::Failed,
             Some("The rollback record does not match.".to_string()),
+            None,
+            "",
+        );
+    }
+    if !can_roll_back(tools, &record) {
+        return finalize(
+            tools,
+            report,
+            ActivationOutcome::Failed,
+            Some("The system was changed in another way.".to_string()),
             None,
             "",
         );
@@ -722,31 +768,96 @@ fn cleanup_old_reports(tools: &Tools, current_operation_id: &str) {
 }
 
 fn rollback_path(tools: &Tools) -> PathBuf {
+    tools.state_dir.join("rollback.json")
+}
+
+/// The record written by a helper from before `state_dir` existed. Read
+/// only, as a fallback: the update that installs this version is itself
+/// recorded there by the old helper, so it must still be found once.
+fn legacy_rollback_path(tools: &Tools) -> PathBuf {
     tools.run_dir.join("rollback.json")
 }
 
-pub(crate) fn load_rollback(tools: &Tools) -> Option<RollbackRecord> {
-    let text = std::fs::read_to_string(rollback_path(tools)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+fn parse_rollback(text: &str) -> Option<RollbackRecord> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
     Some(RollbackRecord {
         operation_id: value.get("operation_id")?.as_str()?.to_string(),
         uid: value.get("uid")?.as_u64()?.try_into().ok()?,
         toplevel: value.get("toplevel")?.as_str()?.to_string(),
         settled: value.get("settled")?.as_bool()?,
+        attempted: value
+            .get("attempted")
+            .and_then(|value| value.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
+pub(crate) fn load_rollback(tools: &Tools) -> Option<RollbackRecord> {
+    std::fs::read_to_string(rollback_path(tools))
+        .ok()
+        .and_then(|text| parse_rollback(&text))
+        .or_else(|| {
+            std::fs::read_to_string(legacy_rollback_path(tools))
+                .ok()
+                .and_then(|text| parse_rollback(&text))
+        })
+}
+
+/// After `DirBuilder::create` returns (which treats an existing symlink to
+/// a directory as success, and leaves an existing directory's mode
+/// untouched), confirms `state_dir` is actually a plain directory owned by
+/// this process, not something left in its place before the runner's
+/// first run, and restores mode 0700 if something else changed it.
+fn verify_state_dir(tools: &Tools) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(&tools.state_dir)?;
+    if metadata.file_type().is_symlink() {
+        return Err(std::io::Error::other(format!(
+            "{} is a symlink, refusing to use it",
+            tools.state_dir.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory, refusing to use it",
+            tools.state_dir.display()
+        )));
+    }
+    if metadata.uid() != tools.required_owner {
+        return Err(std::io::Error::other(format!(
+            "{} is not owned by the expected user, refusing to use it",
+            tools.state_dir.display()
+        )));
+    }
+    if metadata.permissions().mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(&tools.state_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 fn write_rollback(tools: &Tools, record: &RollbackRecord) -> std::io::Result<()> {
-    std::fs::create_dir_all(&tools.run_dir)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&tools.state_dir)?;
+    verify_state_dir(tools)?;
     let text = serde_json::json!({
         "operation_id": record.operation_id,
         "uid": record.uid,
         "toplevel": record.toplevel,
         "settled": record.settled,
+        "attempted": record.attempted,
     })
     .to_string();
-    let tmp = tools.run_dir.join("rollback.json.tmp");
-    std::fs::write(&tmp, text)?;
+    let tmp = tools.state_dir.join("rollback.json.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
     std::fs::rename(&tmp, rollback_path(tools))
 }
 
@@ -768,20 +879,59 @@ fn set_rollback_settled(tools: &Tools, settled: bool) {
     }
 }
 
-/// Records `toplevel` as the rollback target for `operation_id`, keeping the
-/// previously recorded toplevel when an earlier attempt is still unsettled,
-/// and pins it against garbage collection. Returns that toplevel and
-/// whether an earlier, still-unsettled attempt already existed: if so, the
-/// system already differs from the last working one, regardless of
-/// whether this attempt's own switch succeeds.
-fn record_rollback(tools: &Tools, operation_id: &str, uid: u32) -> Result<(String, bool), String> {
-    let existing_unsettled = load_rollback(tools).filter(|record| !record.settled);
-    let already_diverged = existing_unsettled.is_some();
-    let toplevel = match existing_unsettled {
-        Some(existing) => existing.toplevel,
-        None => current_toplevel(tools)
-            .ok_or_else(|| "cannot resolve the current profile".to_string())?,
+/// Whether `record` is still safe to continue or roll back to: either no
+/// install has been attempted since it was recorded (`attempted` empty,
+/// meaning unknown rather than none), the current profile is one of those
+/// attempted installs, or the current profile is still the record's own
+/// target. If the current profile cannot be resolved at all, nothing is
+/// safe.
+pub(crate) fn can_roll_back(tools: &Tools, record: &RollbackRecord) -> bool {
+    let Some(profile) = current_toplevel(tools) else {
+        return false;
     };
+    record.attempted.is_empty() || record.attempted.contains(&profile) || profile == record.toplevel
+}
+
+/// Whether a not-yet-settled record may be continued for a further
+/// install, rather than restarted: narrower than [`can_roll_back`], which
+/// also accepts the current profile having drifted back to exactly
+/// `record.toplevel`. That coincidence does not make a record's attempted
+/// installs any more known, so continuing on it here would wrongly mark
+/// this install as having already diverged when nothing has.
+fn can_continue(record: &RollbackRecord, profile: &str) -> bool {
+    record.attempted.is_empty() || record.attempted.iter().any(|attempt| attempt == profile)
+}
+
+/// Continues the existing rollback record for `new_system` when it is not
+/// settled and [`can_continue`] still holds for it, keeping its toplevel
+/// and adding `new_system` to its attempted installs; otherwise starts a
+/// fresh record with the current profile as the toplevel. Pins the
+/// toplevel against garbage collection. Returns that toplevel and whether
+/// an earlier, still-continued attempt already existed: if so, the system
+/// already differs from the last working one, regardless of whether this
+/// attempt's own switch succeeds.
+fn record_rollback(
+    tools: &Tools,
+    operation_id: &str,
+    uid: u32,
+    new_system: &str,
+) -> Result<(String, bool), String> {
+    let profile =
+        current_toplevel(tools).ok_or_else(|| "cannot resolve the current profile".to_string())?;
+    let existing =
+        load_rollback(tools).filter(|record| !record.settled && can_continue(record, &profile));
+    let already_diverged = existing.is_some();
+    let (toplevel, mut attempted) = match existing {
+        Some(existing) => {
+            let mut attempted = existing.attempted;
+            if attempted.is_empty() {
+                attempted.push(profile.clone());
+            }
+            (existing.toplevel, attempted)
+        }
+        None => (profile, Vec::new()),
+    };
+    attempted.push(new_system.to_string());
     pin(tools, ROLLBACK_GCROOT, &toplevel)?;
     write_rollback(
         tools,
@@ -790,6 +940,7 @@ fn record_rollback(tools: &Tools, operation_id: &str, uid: u32) -> Result<(Strin
             uid,
             toplevel: toplevel.clone(),
             settled: false,
+            attempted,
         },
     )
     .map_err(|error| error.to_string())?;

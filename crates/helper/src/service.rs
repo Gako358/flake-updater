@@ -113,32 +113,20 @@ impl Helper {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), HelperError> {
-        self.touch();
-        let sender = sender_of(&header)?;
-        if !valid_operation_id(&operation_id) {
-            return Err(HelperError::InvalidArgument(
-                "the operation id is not valid".to_string(),
-            ));
-        }
-        if validate::check_toplevel(
-            &toplevel,
-            &self.tools.current_system_file,
-            self.tools.required_owner,
-            &self.tools.store_prefix,
-        )
-        .is_err()
-        {
-            return Err(HelperError::InvalidArgument(
-                "the path is not a valid system toplevel".to_string(),
-            ));
-        }
-        let uid = connection_uid(connection, sender).await?;
-        self.begin_dialog(uid)?;
-        let result = self
-            .authorize_and_activate(connection, sender, uid, &operation_id, &toplevel)
-            .await;
-        self.end_dialog(uid);
-        result
+        self.handle_activate(operation_id, toplevel, &header, connection, "activate")
+            .await
+    }
+
+    #[zbus(name = "ActivateAtBoot")]
+    async fn activate_at_boot(
+        &self,
+        operation_id: String,
+        toplevel: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<(), HelperError> {
+        self.handle_activate(operation_id, toplevel, &header, connection, "activate-boot")
+            .await
     }
 
     #[zbus(name = "RollBack")]
@@ -165,6 +153,11 @@ impl Helper {
         if !rollback_matches(&record, &failed_operation_id, uid) {
             return Err(HelperError::NoRollBack(
                 "the rollback record does not match".to_string(),
+            ));
+        }
+        if !runner::can_roll_back(&self.tools, &record) {
+            return Err(HelperError::NoRollBack(
+                "the system was changed in another way".to_string(),
             ));
         }
         self.begin_dialog(uid)?;
@@ -256,6 +249,52 @@ impl Helper {
 }
 
 impl Helper {
+    /// Shared by the `Activate` and `ActivateAtBoot` D-Bus methods: same
+    /// validation, polkit action and one-dialog limit, differing only in
+    /// which runner subcommand starts.
+    async fn handle_activate(
+        &self,
+        operation_id: String,
+        toplevel: String,
+        header: &zbus::message::Header<'_>,
+        connection: &zbus::Connection,
+        subcommand: &str,
+    ) -> Result<(), HelperError> {
+        self.touch();
+        let sender = sender_of(header)?;
+        if !valid_operation_id(&operation_id) {
+            return Err(HelperError::InvalidArgument(
+                "the operation id is not valid".to_string(),
+            ));
+        }
+        if validate::check_toplevel(
+            &toplevel,
+            &self.tools.current_system_file,
+            self.tools.required_owner,
+            &self.tools.store_prefix,
+        )
+        .is_err()
+        {
+            return Err(HelperError::InvalidArgument(
+                "the path is not a valid system toplevel".to_string(),
+            ));
+        }
+        let uid = connection_uid(connection, sender).await?;
+        self.begin_dialog(uid)?;
+        let result = self
+            .authorize_and_activate(
+                connection,
+                sender,
+                uid,
+                &operation_id,
+                &toplevel,
+                subcommand,
+            )
+            .await;
+        self.end_dialog(uid);
+        result
+    }
+
     async fn authorize_and_activate(
         &self,
         connection: &zbus::Connection,
@@ -263,6 +302,7 @@ impl Helper {
         uid: u32,
         operation_id: &str,
         toplevel: &str,
+        subcommand: &str,
     ) -> Result<(), HelperError> {
         let system = name_after_hash(toplevel);
         authorize(
@@ -273,7 +313,7 @@ impl Helper {
             NOT_ALLOWED_ACTIVATE,
         )
         .await?;
-        start_runner("activate", &[operation_id, &uid.to_string(), toplevel]).await
+        start_runner(subcommand, &[operation_id, &uid.to_string(), toplevel]).await
     }
 
     async fn authorize_and_roll_back(
@@ -491,6 +531,7 @@ mod tests {
             uid,
             toplevel: "/nix/store/x-old".to_string(),
             settled: false,
+            attempted: Vec::new(),
         }
     }
 

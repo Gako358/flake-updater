@@ -8,11 +8,16 @@ use std::path::PathBuf;
 pub use flake_updater_contracts::activation::ActivationReport;
 pub use home::{HomeCommand, run_home};
 
+/// The helper's `NoRollBack` error and the Home Manager refusal both use this text,
+/// regardless of what either side's own detail message says.
+pub(crate) const TEXT_NO_ROLLBACK: &str = "The roll back is no longer available.";
+
 #[derive(Debug)]
 pub enum ActivationError {
     NoAgent(String),
     Refused(String),
     Unavailable(String),
+    NoRollBack(String),
 }
 
 impl std::fmt::Display for ActivationError {
@@ -20,7 +25,8 @@ impl std::fmt::Display for ActivationError {
         match self {
             ActivationError::NoAgent(message)
             | ActivationError::Refused(message)
-            | ActivationError::Unavailable(message) => f.write_str(message),
+            | ActivationError::Unavailable(message)
+            | ActivationError::NoRollBack(message) => f.write_str(message),
         }
     }
 }
@@ -53,9 +59,24 @@ impl Activator {
     ) -> Result<(), ActivationError> {
         match self {
             Activator::System => helper::roll_back(operation_id, failed_operation_id).await,
-            Activator::Home { .. } => {
-                home::spawn_roll_back(operation_id, failed_operation_id).await
+            Activator::Home { state_dir } => {
+                home::spawn_roll_back(state_dir, operation_id, failed_operation_id).await
             }
+        }
+    }
+
+    /// NixOS only; `Activator::Home` has no boot-time install, since Home Manager has no
+    /// boot menu entry to set.
+    pub async fn activate_at_boot(
+        &self,
+        operation_id: &str,
+        toplevel: &str,
+    ) -> Result<(), ActivationError> {
+        match self {
+            Activator::System => helper::activate_at_boot(operation_id, toplevel).await,
+            Activator::Home { .. } => Err(ActivationError::Unavailable(
+                "Home Manager cannot install at the next boot.".to_string(),
+            )),
         }
     }
 
@@ -74,6 +95,28 @@ impl Activator {
         match self {
             Activator::System => helper::report(operation_id).await,
             Activator::Home { state_dir } => home::read_report(state_dir, operation_id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn activate_at_boot_on_home_is_unavailable() {
+        let activator = Activator::Home {
+            state_dir: PathBuf::from("/tmp/flake-updater-activation-test"),
+        };
+        let operation_id = "0".repeat(32);
+        match activator
+            .activate_at_boot(&operation_id, "/nix/store/x")
+            .await
+        {
+            Err(ActivationError::Unavailable(message)) => {
+                assert_eq!(message, "Home Manager cannot install at the next boot.");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
         }
     }
 }

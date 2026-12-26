@@ -153,6 +153,7 @@ exit 1
     }
 
     fn set_current_generation(&self, generation: &Path) {
+        let _ = fs::remove_file(self.profile());
         symlink(generation, self.profile()).unwrap();
     }
 
@@ -835,6 +836,350 @@ fn roll_back_writes_profile_changed_before_running_the_activation_script() {
     let dir = tempfile::tempdir().unwrap();
     fork_and_run(
         "roll_back_writes_profile_changed_before_running_the_activation_script",
+        dir.path(),
+    );
+}
+
+#[test]
+fn roll_back_twice_after_a_successful_install_only_restores_the_profile_once() {
+    if let Some(root) = forked_root() {
+        let scenario = Scenario::new(&root);
+        let old = scenario.generation("old");
+        scenario.set_current_generation(&old);
+        let new = scenario.generation("new");
+
+        let activate_id = "1".repeat(32);
+        let code = run_home(
+            HomeCommand::Activate {
+                operation_id: activate_id.clone(),
+                generation: new.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(is_success(&code));
+
+        let first_roll_back_id = "2".repeat(32);
+        let first_code = run_home(
+            HomeCommand::RollBack {
+                operation_id: first_roll_back_id,
+                failed_operation_id: activate_id.clone(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(is_success(&first_code));
+        assert_eq!(fs::read_link(scenario.profile()).unwrap(), old);
+
+        let second_roll_back_id = "3".repeat(32);
+        let second_code = run_home(
+            HomeCommand::RollBack {
+                operation_id: second_roll_back_id,
+                failed_operation_id: activate_id,
+            },
+            &scenario.state_dir(),
+        );
+        assert!(
+            is_success(&second_code),
+            "a second roll back of the same offer changes nothing further"
+        );
+        assert_eq!(fs::read_link(scenario.profile()).unwrap(), old);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fork_and_run(
+        "roll_back_twice_after_a_successful_install_only_restores_the_profile_once",
+        dir.path(),
+    );
+}
+
+#[test]
+fn activating_through_two_failures_in_a_row_still_rolls_back_to_the_original() {
+    if let Some(root) = forked_root() {
+        let scenario = Scenario::new(&root);
+        let old = scenario.generation("old");
+        scenario.set_current_generation(&old);
+
+        let broken_b = scenario.failing_generation("broken-b");
+        let activate_b_id = "4".repeat(32);
+        let code_b = run_home(
+            HomeCommand::Activate {
+                operation_id: activate_b_id,
+                generation: broken_b.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(!is_success(&code_b));
+
+        let broken_c = scenario.failing_generation("broken-c");
+        let activate_c_id = "5".repeat(32);
+        let code_c = run_home(
+            HomeCommand::Activate {
+                operation_id: activate_c_id.clone(),
+                generation: broken_c.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(!is_success(&code_c));
+        assert_eq!(fs::read_link(scenario.profile()).unwrap(), broken_c);
+
+        let roll_back_id = "6".repeat(32);
+        let code = run_home(
+            HomeCommand::RollBack {
+                operation_id: roll_back_id,
+                failed_operation_id: activate_c_id,
+            },
+            &scenario.state_dir(),
+        );
+        assert!(is_success(&code));
+        assert_eq!(fs::read_link(scenario.profile()).unwrap(), old);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fork_and_run(
+        "activating_through_two_failures_in_a_row_still_rolls_back_to_the_original",
+        dir.path(),
+    );
+}
+
+#[test]
+fn an_external_profile_change_refuses_the_roll_back_and_leaves_it_in_place() {
+    if let Some(root) = forked_root() {
+        let scenario = Scenario::new(&root);
+        let old = scenario.generation("old");
+        scenario.set_current_generation(&old);
+        let new = scenario.generation("new");
+
+        let activate_id = "7".repeat(32);
+        let code = run_home(
+            HomeCommand::Activate {
+                operation_id: activate_id.clone(),
+                generation: new.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(is_success(&code));
+
+        // Something outside `run_home` changed the profile again, bypassing its record.
+        let external = scenario.generation("external");
+        scenario.set_current_generation(&external);
+
+        let roll_back_id = "8".repeat(32);
+        let roll_back_code = run_home(
+            HomeCommand::RollBack {
+                operation_id: roll_back_id.clone(),
+                failed_operation_id: activate_id,
+            },
+            &scenario.state_dir(),
+        );
+        assert!(!is_success(&roll_back_code));
+        let report = scenario.report(&roll_back_id);
+        assert_eq!(report.outcome, Some(ActivationOutcome::Failed));
+
+        assert_eq!(fs::read_link(scenario.profile()).unwrap(), external);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fork_and_run(
+        "an_external_profile_change_refuses_the_roll_back_and_leaves_it_in_place",
+        dir.path(),
+    );
+}
+
+#[test]
+fn an_external_profile_change_before_the_next_install_starts_a_fresh_record() {
+    if let Some(root) = forked_root() {
+        let scenario = Scenario::new(&root);
+        let old = scenario.generation("old");
+        scenario.set_current_generation(&old);
+
+        let broken_b = scenario.failing_generation("broken-b");
+        let activate_b_id = "9".repeat(32);
+        run_home(
+            HomeCommand::Activate {
+                operation_id: activate_b_id,
+                generation: broken_b.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+
+        // Something outside `run_home` changed the profile again, bypassing its record.
+        let external = scenario.generation("external");
+        scenario.set_current_generation(&external);
+
+        scenario.fail_nix_env();
+        let activate_f_id = "a".repeat(32);
+        let new_f = scenario.generation("new-f");
+        let code = run_home(
+            HomeCommand::Activate {
+                operation_id: activate_f_id.clone(),
+                generation: new_f.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(!is_success(&code));
+
+        let report = scenario.report(&activate_f_id);
+        assert_eq!(
+            report.previous_toplevel,
+            Some(external.display().to_string()),
+            "a fresh record's baseline is the current profile, not the stale one"
+        );
+        assert!(
+            !report.profile_changed,
+            "a fresh record starts with profile_changed false, unlike a continued one"
+        );
+
+        let rollback = scenario.rollback();
+        assert_eq!(rollback["operation_id"], serde_json::json!(activate_f_id));
+        assert_eq!(
+            rollback["toplevel"],
+            serde_json::json!(external.display().to_string())
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fork_and_run(
+        "an_external_profile_change_before_the_next_install_starts_a_fresh_record",
+        dir.path(),
+    );
+}
+
+#[test]
+fn roll_back_is_refused_when_the_target_generation_no_longer_exists() {
+    if let Some(root) = forked_root() {
+        let scenario = Scenario::new(&root);
+        let old = scenario.generation("old");
+        scenario.set_current_generation(&old);
+        let broken = scenario.failing_generation("broken");
+
+        let activate_id = "b".repeat(32);
+        run_home(
+            HomeCommand::Activate {
+                operation_id: activate_id.clone(),
+                generation: broken.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+
+        fs::remove_dir_all(&old).unwrap();
+
+        let roll_back_id = "c".repeat(32);
+        let code = run_home(
+            HomeCommand::RollBack {
+                operation_id: roll_back_id.clone(),
+                failed_operation_id: activate_id,
+            },
+            &scenario.state_dir(),
+        );
+        assert!(!is_success(&code));
+        let report = scenario.report(&roll_back_id);
+        assert_eq!(report.message.as_deref(), Some("No rollback is available."));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fork_and_run(
+        "roll_back_is_refused_when_the_target_generation_no_longer_exists",
+        dir.path(),
+    );
+}
+
+#[test]
+fn a_record_without_attempted_still_works_and_the_roll_back_stays_allowed() {
+    if let Some(root) = forked_root() {
+        let scenario = Scenario::new(&root);
+        let old = scenario.generation("old");
+        scenario.set_current_generation(&old);
+        scenario.write_rollback("legacy-operation", &old, false);
+
+        scenario.fail_nix_env();
+        let activate_id = "d".repeat(32);
+        let new = scenario.generation("new");
+        let code = run_home(
+            HomeCommand::Activate {
+                operation_id: activate_id.clone(),
+                generation: new.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(!is_success(&code));
+        let report = scenario.report(&activate_id);
+        assert!(
+            report.profile_changed,
+            "an unsettled record missing `attempted` is still continuable"
+        );
+
+        let rollback = scenario.rollback();
+        assert_eq!(rollback["operation_id"], serde_json::json!(activate_id));
+        assert_eq!(rollback["settled"], serde_json::json!(false));
+
+        scenario.unfail_nix_env();
+        let roll_back_id = "e".repeat(32);
+        let roll_back_code = run_home(
+            HomeCommand::RollBack {
+                operation_id: roll_back_id,
+                failed_operation_id: activate_id,
+            },
+            &scenario.state_dir(),
+        );
+        assert!(
+            is_success(&roll_back_code),
+            "the roll back stays allowed when `attempted` is missing"
+        );
+        assert_eq!(fs::read_link(scenario.profile()).unwrap(), old);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fork_and_run(
+        "a_record_without_attempted_still_works_and_the_roll_back_stays_allowed",
+        dir.path(),
+    );
+}
+
+#[test]
+fn activate_fails_before_the_profile_is_set_when_the_rollback_record_cannot_be_written() {
+    if let Some(root) = forked_root() {
+        let scenario = Scenario::new(&root);
+        let old = scenario.generation("old");
+        scenario.set_current_generation(&old);
+        let new = scenario.generation("new");
+
+        // `rollback.json` is a directory, not a file: the write's final rename then fails,
+        // standing in for a write error (e.g. a full disk) without relying on permissions,
+        // which `root` in a sandbox would ignore anyway. Only this one path is blocked, so
+        // the activation's own report, under a different name, still gets written.
+        let home_dir = scenario.state_dir().join("home");
+        fs::create_dir_all(home_dir.join("rollback.json")).unwrap();
+
+        let operation_id = "f".repeat(32);
+        let code = run_home(
+            HomeCommand::Activate {
+                operation_id: operation_id.clone(),
+                generation: new.display().to_string(),
+            },
+            &scenario.state_dir(),
+        );
+        assert!(!is_success(&code));
+
+        let report = scenario.report(&operation_id);
+        assert_eq!(report.outcome, Some(ActivationOutcome::Failed));
+        assert!(!report.profile_changed);
+        assert!(
+            report
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("Could not record the rollback target:")
+        );
+
+        assert_eq!(
+            fs::read_link(scenario.profile()).unwrap(),
+            old,
+            "the profile must not be changed when the rollback record could not be written"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fork_and_run(
+        "activate_fails_before_the_profile_is_set_when_the_rollback_record_cannot_be_written",
         dir.path(),
     );
 }
