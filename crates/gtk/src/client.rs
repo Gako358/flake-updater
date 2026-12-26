@@ -1,3 +1,4 @@
+use flake_updater_contracts::history::HistoryEntry;
 use flake_updater_contracts::names::{DAEMON_NAME, DAEMON_PATH};
 use flake_updater_contracts::status::{Action, Status};
 use gtk::gio;
@@ -90,6 +91,24 @@ impl Client {
             .await
             .map(|_| ())
             .map_err(|error| ClientError(error.to_string()))
+    }
+
+    pub async fn get_history(&self) -> Result<Vec<HistoryEntry>, ClientError> {
+        let reply = self
+            .proxy
+            .call_future(
+                "GetHistory",
+                None,
+                gio::DBusCallFlags::NONE,
+                CALL_TIMEOUT_MS,
+            )
+            .await
+            .map_err(|error| ClientError(error.to_string()))?;
+        let text: String = reply
+            .child_value(0)
+            .get()
+            .ok_or_else(|| ClientError("malformed history".to_string()))?;
+        serde_json::from_str(&text).map_err(|error| ClientError(error.to_string()))
     }
 
     pub async fn choose(&self, path: &str, configuration: &str) -> Result<(), ClientError> {
