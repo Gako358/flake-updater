@@ -126,6 +126,26 @@ fn idle_first_check_runs() {
 }
 
 #[test]
+fn a_later_check_shows_in_the_title_and_keeps_the_buttons() {
+    for phase in [Phase::Idle, Phase::Available, Phase::Blocked] {
+        let mut state = State {
+            phase,
+            selection: Some(selection()),
+            relation: Relation::UpToDate,
+            last_check: Some(1),
+            ..Default::default()
+        };
+        let status_info = info(TargetKind::Nixos, true);
+        let resting = flake_updater_view::status(&state, &status_info).view;
+        state.checking = true;
+        let checking = flake_updater_view::status(&state, &status_info).view;
+        assert_ne!(resting.title, "Checking for updates");
+        assert_eq!(checking.title, "Checking for updates");
+        assert_eq!(checking.buttons, resting.buttons);
+    }
+}
+
+#[test]
 fn idle_revision_unknown_offers_a_one_time_install() {
     let state = State {
         phase: Phase::Idle,

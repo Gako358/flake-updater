@@ -10,7 +10,7 @@ use flake_updater_contracts::status::{
 
 pub fn status(state: &State, info: &StatusInfo) -> Status {
     let cleanup = build_cleanup(state, info);
-    let (view, setup) = match state.phase {
+    let (mut view, setup) = match state.phase {
         Phase::Setup if info.preset => (preset_view(state), None),
         Phase::Setup => {
             let (view, setup) = setup_view_and_data(state, info);
@@ -27,6 +27,9 @@ pub fn status(state: &State, info: &StatusInfo) -> Status {
         Phase::Done => (done_view(state), None),
         Phase::Failed => (failed_view(state), None),
     };
+    if state.checking && matches!(state.phase, Phase::Idle | Phase::Available | Phase::Blocked) {
+        view.title = "Checking for updates".to_string();
+    }
 
     Status {
         schema: STATUS_SCHEMA,

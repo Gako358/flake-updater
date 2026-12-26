@@ -385,7 +385,7 @@ nixosTest {
         )
         assert "Exec=flake-updater show" in desktop_entry, desktop_entry
 
-    with subtest("the panel is centered on the monitor"):
+    with subtest("the panel is a centered, movable window with a working close button"):
         import json
 
         sig = machine.succeed("ls /run/user/1000/hypr").strip().splitlines()[0]
@@ -393,21 +393,79 @@ nixosTest {
         def hyprctl(cmd):
             return run_as("alice", f"HYPRLAND_INSTANCE_SIGNATURE={sig} hyprctl {cmd}")
 
+        def panel_windows():
+            clients = json.loads(machine.succeed(hyprctl("-j clients")))
+            return [client for client in clients if client["title"] == "Flake Updater"]
+
+        def panel_status():
+            return json.loads(machine.succeed(run_as("alice", "flake-updater status --json")))
+
+        def wait_for_panel(count):
+            for _ in range(30):
+                if len(panel_windows()) == count:
+                    # Let the opening animation and the size settle.
+                    time.sleep(2)
+                    return
+                time.sleep(1)
+            _, panel_log = machine.execute(
+                run_as("alice", "journalctl --user -u flake-updater-panel.service --no-pager -n 100 2>&1")
+            )
+            assert False, f"{panel_windows()}\n{panel_status()}\n{panel_log}"
+
+        monitor = json.loads(machine.succeed(hyprctl("-j monitors")))[0]
+
+        def pointer(events):
+            assert machine.qmp_client is not None
+            machine.qmp_client.send("input-send-event", {"events": events})
+            time.sleep(0.3)
+
+        def move(x, y):
+            pointer(
+                [
+                    {"type": "abs", "data": {"axis": axis, "value": int(value * 32767 / size)}}
+                    for axis, value, size in (
+                        ("x", x, monitor["width"]),
+                        ("y", y, monitor["height"]),
+                    )
+                ]
+            )
+
+        def button(down):
+            pointer([{"type": "btn", "data": {"button": "left", "down": down}}])
+
         machine.succeed(run_as("alice", "flake-updater show"))
-        machine.wait_until_succeeds(hyprctl("-j layers") + ' | grep -q flake-updater')
-        layers = json.loads(machine.succeed(hyprctl("-j layers")))
-        monitors = json.loads(machine.succeed(hyprctl("-j monitors")))
-        rect = next(
-            layer
-            for monitor_layers in layers.values()
-            for level in monitor_layers["levels"].values()
-            for layer in level
-            if layer["namespace"] == "flake-updater"
-        )
-        monitor = monitors[0]
-        assert abs((rect["x"] + rect["w"] / 2) - monitor["width"] / 2) <= 2, (rect, monitor)
-        assert abs((rect["y"] + rect["h"] / 2) - monitor["height"] / 2) <= 2, (rect, monitor)
-        machine.succeed(run_as("alice", "flake-updater invoke hide"))
+        wait_for_panel(1)
+        window = panel_windows()[0]
+        x, y = window["at"]
+        w, h = window["size"]
+        assert window["floating"], window
+        # Hyprland centers within the area its bars leave free.
+        left, top, right, bottom = monitor["reserved"]
+        assert abs((x + w / 2) - (left + monitor["width"] - right) / 2) <= 2, (window, monitor)
+        assert abs((y + h / 2) - (top + monitor["height"] - bottom) / 2) <= 2, (window, monitor)
+
+        move(x + 60, y + 30)
+        button(True)
+        for step in range(1, 11):
+            move(x + 60 + 10 * step, y + 30 + 10 * step)
+        button(False)
+        time.sleep(1)
+        moved = panel_windows()[0]["at"]
+        assert moved[0] > x + 50 and moved[1] > y + 50, (window, moved)
+
+        move(moved[0] + w - 32, moved[1] + 32)
+        button(True)
+        button(False)
+        wait_for_panel(0)
+        assert panel_status()["popup"] == "none", panel_status()
+
+    with subtest("closing the window through Hyprland hides the popup"):
+        machine.succeed(run_as("alice", "flake-updater show"))
+        wait_for_panel(1)
+        # Bound to closing the active window in Hyprland's default config.
+        machine.send_key("meta_l-c")
+        wait_for_panel(0)
+        assert panel_status()["popup"] == "none", panel_status()
 
     with subtest("a new commit is pushed to the mirror, and the update is found"):
         machine.succeed(

@@ -1,14 +1,12 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
-import Quickshell.Wayland
 
-PanelWindow {
+FloatingWindow {
     id: root
 
     property var status: null
     property bool showingSummary: false
-    property bool localFocus: false
 
     Theme { id: theme }
 
@@ -16,21 +14,19 @@ PanelWindow {
     readonly property var view: status ? status.view : null
     readonly property bool awaitingPassword: status !== null && status.awaiting_password === true
 
+    title: "Flake Updater"
     visible: root.opened && !root.awaitingPassword
     color: "transparent"
-    exclusionMode: ExclusionMode.Ignore
-
-    WlrLayershell.layer: WlrLayer.Top
-    WlrLayershell.namespace: "flake-updater"
-    WlrLayershell.keyboardFocus: (root.visible && ((status !== null && status.focus === true) || root.localFocus))
-        ? WlrKeyboardFocus.OnDemand
-        : WlrKeyboardFocus.None
 
     implicitWidth: card.width
     implicitHeight: card.implicitHeight
+    // Equal sizes make tiling compositors float the window.
+    minimumSize: Qt.size(card.width, card.implicitHeight)
+    maximumSize: minimumSize
+
+    onClosed: if (root.opened && !root.awaitingPassword) root.invoke("hide")
 
     onOpenedChanged: if (!opened) {
-        root.localFocus = false
         root.showingSummary = false
     }
 
@@ -113,14 +109,34 @@ PanelWindow {
             anchors.margins: theme.spacingLarge
             spacing: theme.spacingMedium
 
-            Text {
-                text: root.view ? root.view.title : ""
-                textFormat: Text.PlainText
-                color: theme.textPrimary
-                font.pixelSize: theme.fontSizeTitle
-                font.bold: true
-                wrapMode: Text.WordWrap
+            Item {
                 width: content.width
+                height: Math.max(titleText.implicitHeight, closeButton.height)
+
+                Text {
+                    id: titleText
+                    anchors.left: parent.left
+                    anchors.right: closeButton.left
+                    anchors.rightMargin: theme.spacingSmall
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.view ? root.view.title : ""
+                    textFormat: Text.PlainText
+                    color: theme.textPrimary
+                    font.pixelSize: theme.fontSizeTitle
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                }
+
+                ActionButton {
+                    id: closeButton
+                    width: 28
+                    height: 28
+                    label: "\u00d7"
+                    Accessible.name: "Close"
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    onActivated: root.invoke("hide")
+                }
             }
 
             Text {
@@ -278,13 +294,9 @@ PanelWindow {
             }
         }
 
-        MouseArea {
-            anchors.fill: parent
-            propagateComposedEvents: true
-            onPressed: (mouse) => {
-                root.localFocus = true
-                mouse.accepted = false
-            }
+        DragHandler {
+            target: null
+            onActiveChanged: if (active) root.startSystemMove()
         }
     }
 }

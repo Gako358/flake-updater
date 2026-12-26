@@ -236,7 +236,7 @@ flake-updater test     # Test local changes
 flake-updater switch   # Switch to local changes
 ```
 
-A "Flake Updater" entry in your application launcher runs `flake-updater show`, whatever your `settings.ui` is set to. On Hyprland, the panel is always centered on the screen; there is no position option.
+A "Flake Updater" entry in your application launcher runs `flake-updater show`, whatever your `settings.ui` is set to. On Hyprland, the panel is a floating window that opens centered on the screen. Drag it to move it, and close it with the cross in the top right corner or Escape.
 
 ## Clean-up
 
