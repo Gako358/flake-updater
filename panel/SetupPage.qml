@@ -60,7 +60,7 @@ Item {
                 radius: theme.radius
                 color: theme.background
                 border.width: 1
-                border.color: pathField.activeFocus ? theme.focusOutline : theme.border
+                border.color: pathField.activeFocus ? theme.focusOutline : theme.inputBorder
 
                 TextInput {
                     id: pathField
