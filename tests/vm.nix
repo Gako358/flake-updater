@@ -100,7 +100,14 @@ nixosTest {
           Type = "oneshot";
           RemainAfterExit = true;
         };
-        script = "git clone -q ${fixtureMirror}/mirror.git /etc/nixos";
+        # Runs again on every boot; after a reboot that follows an
+        # at-boot install /etc/nixos is already a clone from an earlier
+        # start, and a second `git clone` into it would fail.
+        script = ''
+          if [ ! -e /etc/nixos/.git ]; then
+            git clone -q ${fixtureMirror}/mirror.git /etc/nixos
+          fi
+        '';
       };
 
       services.flake-updater = {
@@ -162,6 +169,13 @@ nixosTest {
                   "ls /nix/var/nix/profiles/ 2>/dev/null | grep -c 'system-[0-9]*-link' || true"
               ).strip()
           )
+
+      def running_marker():
+          status, output = machine.execute("cat /etc/flake-updater-marker 2>/dev/null")
+          return output.strip() if status == 0 else ""
+
+      def profile_toplevel():
+          return machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
 
       machine.wait_for_unit("multi-user.target")
       machine.wait_for_unit("flake-updater-vm-fixture.service")
@@ -295,5 +309,49 @@ nixosTest {
               run_as("alice", busctl_helper("GetOperation", "s", op_rb) + " | grep -q switched"),
               timeout=180,
           )
+
+      with subtest("an at-boot install survives a reboot, then a direct profile change refuses roll back"):
+          op_boot_setup = uuid.uuid4().hex
+          machine.succeed(run_as("alice", busctl_helper("Activate", "ss", op_boot_setup, "${other1}")))
+          machine.wait_until_succeeds(
+              run_as("alice", busctl_helper("GetOperation", "s", op_boot_setup) + " | grep -q switched"),
+              timeout=180,
+          )
+          assert running_marker() == "other1"
+
+          op_boot = uuid.uuid4().hex
+          machine.succeed(run_as("alice", busctl_helper("ActivateAtBoot", "ss", op_boot, "${original}")))
+          machine.wait_until_succeeds(
+              run_as("alice", busctl_helper("GetOperation", "s", op_boot) + " | grep -q next_boot"),
+              timeout=180,
+          )
+          assert running_marker() == "other1"
+          assert profile_toplevel() == "${original}"
+
+          machine.shutdown()
+          machine.start()
+          machine.wait_for_unit("multi-user.target")
+          machine.wait_for_unit("flake-updater-vm-fixture.service")
+
+          machine.succeed("test -f /var/lib/flake-updater/rollback.json")
+
+          op_rb_boot = uuid.uuid4().hex
+          machine.succeed(run_as("alice", busctl_helper("RollBack", "ss", op_rb_boot, op_boot)))
+          machine.wait_until_succeeds(
+              run_as("alice", busctl_helper("GetOperation", "s", op_rb_boot) + " | grep -q switched"),
+              timeout=180,
+          )
+          assert running_marker() == "other1"
+          assert profile_toplevel() == "${other1}"
+
+          machine.succeed("nix-env -p /nix/var/nix/profiles/system --set ${other2}")
+
+          op_rb_refused = uuid.uuid4().hex
+          status, output = machine.execute(
+              run_as("alice", busctl_helper("RollBack", "ss", op_rb_refused, op_boot))
+          )
+          assert status != 0, output
+          assert "the system was changed in another way" in output, output
+          assert profile_toplevel() == "${other2}"
     '';
 }
