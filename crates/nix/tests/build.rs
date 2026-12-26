@@ -9,7 +9,8 @@ use flake_updater_contracts::state::{ActivationRecord, BuildFailure};
 use flake_updater_contracts::status::ChangeKind;
 use flake_updater_nix::{
     CancelToken, NixTools, SystemPaths, build, built_at, check, closure_diff, configurations,
-    generations, in_closure, out_path, restart_required, running_system, source_path,
+    generations, in_closure, needs_restart, out_path, profile_toplevel, restart_required,
+    running_system, source_path,
 };
 use tempfile::tempdir;
 
@@ -500,6 +501,40 @@ fn restart_required_compares_kernel_initrd_and_kernel_modules() {
 }
 
 #[test]
+fn needs_restart_is_false_without_a_booted_system() {
+    let dir = tempdir().unwrap();
+    let paths = base_paths(dir.path());
+    let toplevel = paths.current_system.clone();
+    assert!(!needs_restart(&paths, &toplevel));
+}
+
+#[test]
+fn needs_restart_compares_kernel_initrd_and_kernel_modules() {
+    let dir = tempdir().unwrap();
+    let toplevel = dir.path().join("toplevel");
+    let booted = dir.path().join("booted-system");
+    fs::create_dir_all(&toplevel).unwrap();
+    fs::create_dir_all(&booted).unwrap();
+    let kernel_a = dir.path().join("kernel-a");
+    let kernel_b = dir.path().join("kernel-b");
+    fs::write(&kernel_a, b"a").unwrap();
+    fs::write(&kernel_b, b"b").unwrap();
+    for component in ["kernel", "initrd", "kernel-modules"] {
+        symlink(&kernel_a, toplevel.join(component)).unwrap();
+        symlink(&kernel_a, booted.join(component)).unwrap();
+    }
+    let paths = SystemPaths {
+        booted_system: booted,
+        ..base_paths(dir.path())
+    };
+    assert!(!needs_restart(&paths, &toplevel));
+
+    fs::remove_file(toplevel.join("kernel")).unwrap();
+    symlink(&kernel_b, toplevel.join("kernel")).unwrap();
+    assert!(needs_restart(&paths, &toplevel));
+}
+
+#[test]
 fn built_at_reads_the_generation_links_own_mtime() {
     let dir = tempdir().unwrap();
     let profiles = dir.path().join("profiles");
@@ -531,6 +566,49 @@ fn built_at_is_none_without_a_profile() {
     let dir = tempdir().unwrap();
     let paths = base_paths(dir.path());
     assert_eq!(built_at(&paths, TargetKind::Nixos), None);
+}
+
+fn canonical(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn profile_toplevel_resolves_the_nixos_and_home_manager_profiles() {
+    let dir = tempdir().unwrap();
+    let system_store = dir.path().join("store/system");
+    let home_store = dir.path().join("store/home");
+    fs::create_dir_all(&system_store).unwrap();
+    fs::create_dir_all(&home_store).unwrap();
+    let system_profile = dir.path().join("profiles/system");
+    let home_profile = dir.path().join("profiles/home-manager");
+    fs::create_dir_all(system_profile.parent().unwrap()).unwrap();
+    symlink(&system_store, &system_profile).unwrap();
+    symlink(&home_store, &home_profile).unwrap();
+
+    let paths = SystemPaths {
+        system_profile,
+        home_profile,
+        ..base_paths(dir.path())
+    };
+
+    assert_eq!(
+        profile_toplevel(&paths, TargetKind::Nixos),
+        Some(canonical(&system_store))
+    );
+    assert_eq!(
+        profile_toplevel(&paths, TargetKind::HomeManager),
+        Some(canonical(&home_store))
+    );
+}
+
+#[test]
+fn profile_toplevel_is_none_for_a_missing_profile() {
+    let dir = tempdir().unwrap();
+    let paths = base_paths(dir.path());
+    assert_eq!(profile_toplevel(&paths, TargetKind::Nixos), None);
 }
 
 // ---------------------------------------------------------------------

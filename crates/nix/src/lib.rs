@@ -13,8 +13,8 @@ mod system;
 pub use build::{CancelToken, build, check, installable};
 pub use closure::closure_diff;
 pub use system::{
-    SystemPaths, built_at, configurations, generations, in_closure, out_path, restart_required,
-    running_system, source_path,
+    SystemPaths, built_at, configurations, generations, in_closure, needs_restart, out_path,
+    profile_toplevel, restart_required, running_system, source_path,
 };
 
 #[derive(Debug)]
