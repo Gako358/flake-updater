@@ -1,34 +1,435 @@
 //! Pure UI logic, kept free of GTK types so it can be unit tested without a display.
 
+use flake_updater_contracts::history::{self, HistoryEntry, HistoryResult};
 use flake_updater_contracts::status::{
-    Action, Button, ButtonStyle, ChangeKind, Cleanup, CleanupChoice, CleanupResult, Commit,
-    PackageChange, Phase, Setup, SetupChoice, Status, Summary,
+    Action, Button, ButtonStyle, ChangeKind, Cleanup, CleanupChoice, CleanupResult, ClosureDiff,
+    Commit, PackageChange, Phase, Relation, Setup, SetupChoice, Status, Summary,
 };
 
-fn is_local(action: &ButtonAction) -> bool {
-    matches!(action, ButtonAction::Daemon(Action::Test | Action::Switch))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Accent,
+    Success,
+    Warning,
+    Error,
+    Busy,
 }
 
-/// Splits `Test changes`/`Switch to changes` into their own row, so the window
-/// can show them separately from the other buttons. In `Done` they stay with
-/// the rest, since the local buttons there belong to the finished operation
-/// (e.g. `Switch to changes` after a passed test) rather than a second row.
-pub fn split_local(
-    buttons: Vec<DisplayButton>,
-    phase: Phase,
-) -> (Vec<DisplayButton>, Vec<DisplayButton>) {
-    if phase == Phase::Done {
-        return (Vec::new(), buttons);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Badge {
+    pub tone: Tone,
+    pub icon: &'static str,
+}
+
+fn has_button(status: &Status, action: Action) -> bool {
+    status
+        .view
+        .buttons
+        .iter()
+        .any(|button| button.action == action)
+}
+
+/// `Tone::Busy` is rendered as a spinner by `badge::StatusBadge`, so its icon
+/// is never looked at.
+const BUSY_ICON: &str = "";
+
+/// First matching condition wins.
+pub fn badge(status: &Status) -> Badge {
+    let setup_busy = status.setup.as_ref().is_some_and(|setup| setup.busy);
+    if status.phase == Phase::Setup && status.setup.is_none() && has_button(status, Action::Check) {
+        return Badge {
+            tone: Tone::Warning,
+            icon: "dialog-warning-symbolic",
+        };
     }
-    let mut local = Vec::new();
-    let mut rest = Vec::new();
+    if status.phase == Phase::Setup && (status.setup.is_none() || setup_busy) {
+        return Badge {
+            tone: Tone::Busy,
+            icon: BUSY_ICON,
+        };
+    }
+    if status.phase == Phase::Setup {
+        return Badge {
+            tone: Tone::Accent,
+            icon: "folder-symbolic",
+        };
+    }
+    if matches!(
+        status.phase,
+        Phase::Cleaning
+            | Phase::Preparing
+            | Phase::Building
+            | Phase::Activating
+            | Phase::RollingBack
+    ) {
+        return Badge {
+            tone: Tone::Busy,
+            icon: BUSY_ICON,
+        };
+    }
+    if matches!(
+        status.phase,
+        Phase::Idle | Phase::Available | Phase::Blocked
+    ) && status.checking
+    {
+        return Badge {
+            tone: Tone::Busy,
+            icon: BUSY_ICON,
+        };
+    }
+    if status.phase == Phase::Ready {
+        return Badge {
+            tone: Tone::Accent,
+            icon: "folder-download-symbolic",
+        };
+    }
+    if status.phase == Phase::Available {
+        return Badge {
+            tone: Tone::Accent,
+            icon: "folder-download-symbolic",
+        };
+    }
+    if status.phase == Phase::Blocked {
+        return Badge {
+            tone: Tone::Warning,
+            icon: "dialog-warning-symbolic",
+        };
+    }
+    if status.phase == Phase::Failed && status.view.title == "Password needed" {
+        return Badge {
+            tone: Tone::Accent,
+            icon: "dialog-password-symbolic",
+        };
+    }
+    if status.phase == Phase::Failed {
+        return Badge {
+            tone: Tone::Error,
+            icon: "dialog-error-symbolic",
+        };
+    }
+    if status.phase == Phase::Done && has_button(status, Action::Restart) {
+        return Badge {
+            tone: Tone::Warning,
+            icon: "view-refresh-symbolic",
+        };
+    }
+    let has_failed_units = status
+        .summary
+        .as_ref()
+        .is_some_and(|summary| !summary.failed_units.is_empty());
+    if status.phase == Phase::Done
+        && has_failed_units
+        && status.view.title != "Previous system restored"
+    {
+        return Badge {
+            tone: Tone::Warning,
+            icon: "dialog-warning-symbolic",
+        };
+    }
+    if status.phase == Phase::Done {
+        return Badge {
+            tone: Tone::Success,
+            icon: "object-select-symbolic",
+        };
+    }
+    if status.phase == Phase::Idle && status.last_check_error.is_some() {
+        return Badge {
+            tone: Tone::Warning,
+            icon: "dialog-warning-symbolic",
+        };
+    }
+    if status.phase == Phase::Idle && status.relation == Relation::UpToDate {
+        return Badge {
+            tone: Tone::Success,
+            icon: "object-select-symbolic",
+        };
+    }
+    if status.phase == Phase::Idle
+        && matches!(
+            status.relation,
+            Relation::Behind | Relation::UnknownRevision | Relation::UnknownCommit
+        )
+    {
+        return Badge {
+            tone: Tone::Accent,
+            icon: "folder-download-symbolic",
+        };
+    }
+    // The only phase/relation combinations left are idle+diverged and idle+unchecked.
+    Badge {
+        tone: Tone::Accent,
+        icon: "folder-download-symbolic",
+    }
+}
+
+/// History entries: failed is error/cross, any failed service is
+/// warning/warning, next_boot is accent/restart, everything else is
+/// success/check.
+pub fn history_badge(entry: &HistoryEntry) -> Badge {
+    if entry.result == HistoryResult::Failed {
+        return Badge {
+            tone: Tone::Error,
+            icon: "dialog-error-symbolic",
+        };
+    }
+    if !entry.summary.failed_units.is_empty() {
+        return Badge {
+            tone: Tone::Warning,
+            icon: "dialog-warning-symbolic",
+        };
+    }
+    if entry.result == HistoryResult::NextBoot {
+        return Badge {
+            tone: Tone::Accent,
+            icon: "view-refresh-symbolic",
+        };
+    }
+    Badge {
+        tone: Tone::Success,
+        icon: "object-select-symbolic",
+    }
+}
+
+/// The daemon stores and returns history oldest first; the dialog shows it
+/// newest first.
+pub fn newest_first(mut entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
+    entries.reverse();
+    entries
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ButtonAction {
+    Daemon(Action),
+    ShowSummary,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayAction {
+    pub action: ButtonAction,
+    pub label: String,
+    pub style: ButtonStyle,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ActionGroups {
+    pub primary: Option<DisplayAction>,
+    pub main: Vec<DisplayAction>,
+    pub later: Vec<DisplayAction>,
+    pub local: Vec<DisplayAction>,
+    pub footer: Vec<DisplayAction>,
+}
+
+fn is_later(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Later1h | Action::Later4h | Action::LaterTomorrow
+    )
+}
+
+fn is_local(action: Action) -> bool {
+    matches!(action, Action::Test | Action::Switch)
+}
+
+/// Groups the daemon's buttons for display: the first primary button is
+/// pulled out on its own, `later-*` and `test`/`switch` each get their own
+/// group, `setup` and an outside-`failed`/`done` `roll-back` go to the
+/// footer, and everything left (plus a local `Show summary` once the phase
+/// is done and a summary exists) is `main`.
+pub fn group_actions(buttons: &[Button], phase: Phase, has_summary: bool) -> ActionGroups {
+    let mut groups = ActionGroups::default();
     for button in buttons {
-        match &button {
-            DisplayButton::Single(action) if is_local(&action.action) => local.push(button),
-            _ => rest.push(button),
+        let display = DisplayAction {
+            action: ButtonAction::Daemon(button.action),
+            label: button.label.clone(),
+            style: button.style,
+        };
+        if groups.primary.is_none() && button.style == ButtonStyle::Primary {
+            groups.primary = Some(display);
+            continue;
+        }
+        let roll_back_in_footer =
+            button.action == Action::RollBack && phase != Phase::Failed && phase != Phase::Done;
+        if is_later(button.action) {
+            groups.later.push(display);
+        } else if is_local(button.action) {
+            groups.local.push(display);
+        } else if button.action == Action::Setup || roll_back_in_footer {
+            groups.footer.push(display);
+        } else {
+            groups.main.push(display);
         }
     }
-    (local, rest)
+    if phase == Phase::Done && has_summary {
+        groups.main.push(DisplayAction {
+            action: ButtonAction::ShowSummary,
+            label: "Show summary".to_string(),
+            style: ButtonStyle::Normal,
+        });
+    }
+    groups
+}
+
+/// Real text layout needs a live display, so this stands in for "does every
+/// label fit next to another one": a character count a little above the
+/// longest label actually shown two-up ("Install at next boot", 20 chars).
+/// Above the limit, the row gets the whole line to itself instead.
+const MAIN_COLUMN_LABEL_LIMIT: usize = 21;
+
+pub fn main_labels_fit_two_columns(labels: &[&str]) -> bool {
+    labels
+        .iter()
+        .all(|label| label.chars().count() <= MAIN_COLUMN_LABEL_LIMIT)
+}
+
+/// Warning lines are details that start with `On battery` or `Warning: `,
+/// or equal `Metered connection.`; everything else is a plain detail.
+/// Returns (warnings, rest).
+pub fn split_details(details: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut rest = Vec::new();
+    for line in details {
+        if line.starts_with("On battery")
+            || line.starts_with("Warning: ")
+            || line == "Metered connection."
+        {
+            warnings.push(line.clone());
+        } else {
+            rest.push(line.clone());
+        }
+    }
+    (warnings, rest)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryHead {
+    pub counts: String,
+    pub size: String,
+    pub total: String,
+}
+
+fn package_counts(closure: Option<&ClosureDiff>) -> String {
+    // No closure means no package data at all, not zero packages, so this
+    // must not claim "no package changes".
+    let Some(closure) = closure else {
+        return String::new();
+    };
+    let mut changed = 0u32;
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for package in &closure.packages {
+        match package.kind {
+            ChangeKind::Changed => changed += 1,
+            ChangeKind::Added => added += 1,
+            ChangeKind::Removed => removed += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if changed > 0 {
+        parts.push(format!("{changed} changed"));
+    }
+    if added > 0 {
+        parts.push(format!("{added} added"));
+    }
+    if removed > 0 {
+        parts.push(format!("{removed} removed"));
+    }
+    if parts.is_empty() {
+        "No package changes".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn size_delta(closure: Option<&ClosureDiff>) -> String {
+    let Some(closure) = closure else {
+        return String::new();
+    };
+    let diff = closure.new_size as i64 - closure.old_size as i64;
+    match diff.cmp(&0) {
+        std::cmp::Ordering::Equal => "No size change".to_string(),
+        std::cmp::Ordering::Greater => format!("+{}", history::format_size(diff as u64)),
+        std::cmp::Ordering::Less => format!("-{}", history::format_size(diff.unsigned_abs())),
+    }
+}
+
+pub fn summary_head(summary: &Summary) -> SummaryHead {
+    SummaryHead {
+        counts: package_counts(summary.closure.as_ref()),
+        size: size_delta(summary.closure.as_ref()),
+        total: history::size_line(summary),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SummaryRow {
+    Header(&'static str),
+    Package {
+        name: String,
+        value: String,
+        change: ChangeKind,
+        full: String,
+    },
+    Commit {
+        id: String,
+        subject: String,
+    },
+    Unit(String),
+    Cleanup(String),
+}
+
+fn package_value(change: &PackageChange) -> String {
+    match change.kind {
+        ChangeKind::Added => format!("added {}", change.new.join(", ")),
+        ChangeKind::Removed => format!("removed {}", change.old.join(", ")),
+        ChangeKind::Changed => format!("{} -> {}", change.old.join(", "), change.new.join(", ")),
+    }
+}
+
+fn short_commit_id(commit: &Commit) -> String {
+    commit.id[..commit.id.len().min(7)].to_string()
+}
+
+pub fn summary_rows(summary: &Summary) -> Vec<SummaryRow> {
+    let mut rows = Vec::new();
+    if let Some(closure) = &summary.closure
+        && !closure.packages.is_empty()
+    {
+        rows.push(SummaryRow::Header("Packages"));
+        for change in &closure.packages {
+            rows.push(SummaryRow::Package {
+                name: change.name.clone(),
+                value: package_value(change),
+                change: change.kind,
+                full: history::package_line(change),
+            });
+        }
+    }
+    if !summary.commits.is_empty() {
+        rows.push(SummaryRow::Header("Commits"));
+        for commit in &summary.commits {
+            rows.push(SummaryRow::Commit {
+                id: short_commit_id(commit),
+                subject: commit.subject.clone(),
+            });
+        }
+    }
+    if !summary.failed_units.is_empty() {
+        rows.push(SummaryRow::Header("Failed services"));
+        for unit in &summary.failed_units {
+            rows.push(SummaryRow::Unit(unit.clone()));
+        }
+    }
+    if let Some(cleanup) = &summary.cleanup {
+        rows.push(SummaryRow::Cleanup(last_cleanup_text(cleanup)));
+    }
+    rows
+}
+
+/// In `ready` the summary is always shown while one exists; in `done` it
+/// only opens through the "Show summary" toggle.
+pub fn summary_visible(status: &Status, show_summary_toggle: bool) -> bool {
+    status.summary.is_some()
+        && (status.phase == Phase::Ready || (status.phase == Phase::Done && show_summary_toggle))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -96,96 +497,32 @@ pub fn step_keep(choices: &[CleanupChoice], current: u32, delta: i32) -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum ButtonAction {
-    Daemon(Action),
-    ShowSummary,
+struct GroupsShape {
+    primary: Option<(ButtonAction, ButtonStyle)>,
+    main: Vec<(ButtonAction, ButtonStyle)>,
+    later: Vec<(ButtonAction, ButtonStyle)>,
+    local: Vec<(ButtonAction, ButtonStyle)>,
+    footer: Vec<(ButtonAction, ButtonStyle)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct DisplayAction {
-    pub action: ButtonAction,
-    pub label: String,
-    pub style: ButtonStyle,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum DisplayButton {
-    Single(DisplayAction),
-    Later(Vec<DisplayAction>),
-}
-
-/// Groups the `later-*` buttons under one slot and appends a local "Show summary"
-/// button when the phase is done and a summary exists.
-pub fn build_buttons(buttons: &[Button], phase: Phase, has_summary: bool) -> Vec<DisplayButton> {
-    let mut items: Vec<DisplayAction> = buttons
+fn group_shape(items: &[DisplayAction]) -> Vec<(ButtonAction, ButtonStyle)> {
+    items
         .iter()
-        .map(|button| DisplayAction {
-            action: ButtonAction::Daemon(button.action),
-            label: button.label.clone(),
-            style: button.style,
-        })
-        .collect();
-    if phase == Phase::Done && has_summary {
-        items.push(DisplayAction {
-            action: ButtonAction::ShowSummary,
-            label: "Show summary".to_string(),
-            style: ButtonStyle::Normal,
-        });
-    }
-    group_later(&items)
-}
-
-fn is_later(action: &ButtonAction) -> bool {
-    matches!(
-        action,
-        ButtonAction::Daemon(Action::Later1h | Action::Later4h | Action::LaterTomorrow)
-    )
-}
-
-fn group_later(items: &[DisplayAction]) -> Vec<DisplayButton> {
-    let mut result: Vec<DisplayButton> = Vec::new();
-    let mut later_index: Option<usize> = None;
-    for item in items {
-        if is_later(&item.action) {
-            match later_index {
-                Some(index) => {
-                    if let DisplayButton::Later(group) = &mut result[index] {
-                        group.push(item.clone());
-                    }
-                }
-                None => {
-                    later_index = Some(result.len());
-                    result.push(DisplayButton::Later(vec![item.clone()]));
-                }
-            }
-        } else {
-            result.push(DisplayButton::Single(item.clone()));
-        }
-    }
-    result
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum ButtonSlot {
-    Single(ButtonAction, ButtonStyle),
-    Later(Vec<(ButtonAction, ButtonStyle)>),
-}
-
-fn button_slots(buttons: &[DisplayButton]) -> Vec<ButtonSlot> {
-    buttons
-        .iter()
-        .map(|button| match button {
-            DisplayButton::Single(action) => {
-                ButtonSlot::Single(action.action.clone(), action.style)
-            }
-            DisplayButton::Later(group) => ButtonSlot::Later(
-                group
-                    .iter()
-                    .map(|action| (action.action.clone(), action.style))
-                    .collect(),
-            ),
-        })
+        .map(|item| (item.action.clone(), item.style))
         .collect()
+}
+
+fn groups_shape(groups: &ActionGroups) -> GroupsShape {
+    GroupsShape {
+        primary: groups
+            .primary
+            .as_ref()
+            .map(|item| (item.action.clone(), item.style)),
+        main: group_shape(&groups.main),
+        later: group_shape(&groups.later),
+        local: group_shape(&groups.local),
+        footer: group_shape(&groups.footer),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,32 +531,36 @@ struct CleanupOffer {
     keeps: Vec<u32>,
 }
 
-/// What the widget tree looks like for a status: the page, the button set, the
-/// setup choices and the clean-up offer. Equal structures mean the existing
-/// widgets can be updated in place (labels, the progress fraction) instead of
-/// being torn down and rebuilt, which is what keeps an in-flight click (such as
-/// Cancel) and typed or selected input alive across a status update.
+/// What the widget tree looks like for a status: the page, the button
+/// groups, the setup choices and the clean-up offer. Equal structures mean
+/// the existing widgets can be updated in place (labels, the progress
+/// fraction, the badge tone) instead of being torn down and rebuilt, which
+/// is what keeps an in-flight click (such as Cancel) and typed or selected
+/// input alive across a status update. A tone change alone is not part of
+/// this; whether there are warnings, and which summary is shown, are.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Structure {
     page: Phase,
+    has_warnings: bool,
     has_details: bool,
     has_progress: bool,
     show_summary: bool,
-    buttons: Vec<ButtonSlot>,
+    groups: GroupsShape,
     setup_choices: Option<Vec<(String, String)>>,
     has_setup_input: bool,
     cleanup: Option<CleanupOffer>,
 }
 
 pub fn structure(status: &Status, show_summary: bool, cleanup: &CleanupSelection) -> Structure {
-    let display_buttons =
-        build_buttons(&status.view.buttons, status.phase, status.summary.is_some());
+    let (warnings, rest) = split_details(&status.view.details);
+    let groups = group_actions(&status.view.buttons, status.phase, status.summary.is_some());
     Structure {
         page: status.phase,
-        has_details: !status.view.details.is_empty(),
+        has_warnings: !warnings.is_empty(),
+        has_details: !rest.is_empty(),
         has_progress: status.view.progress.is_some(),
-        show_summary: status.phase == Phase::Done && show_summary && status.summary.is_some(),
-        buttons: button_slots(&display_buttons),
+        show_summary: summary_visible(status, show_summary),
+        groups: groups_shape(&groups),
         setup_choices: status.setup.as_ref().map(|setup| {
             setup
                 .choices
@@ -273,53 +614,6 @@ pub fn normalize_path(input: &str) -> String {
     input.trim().to_string()
 }
 
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{value:.0} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-pub struct SummaryText {
-    pub size_line: String,
-    pub package_lines: Vec<String>,
-    pub commit_lines: Vec<String>,
-    pub failed_lines: Vec<String>,
-    pub cleanup_line: Option<String>,
-}
-
-pub fn summary_text(summary: &Summary) -> SummaryText {
-    let size_line = match &summary.closure {
-        Some(closure) => format!(
-            "{} -> {}",
-            format_size(closure.old_size),
-            format_size(closure.new_size)
-        ),
-        None => "Package sizes are unknown.".to_string(),
-    };
-    let package_lines = summary
-        .closure
-        .as_ref()
-        .map(|closure| closure.packages.iter().map(package_line).collect())
-        .unwrap_or_default();
-    let commit_lines = summary.commits.iter().map(commit_line).collect();
-    SummaryText {
-        size_line,
-        package_lines,
-        commit_lines,
-        failed_lines: summary.failed_units.clone(),
-        cleanup_line: summary.cleanup.as_ref().map(last_cleanup_text),
-    }
-}
-
 fn plural_generations(count: u32) -> &'static str {
     if count == 1 {
         "generation"
@@ -336,30 +630,11 @@ pub fn last_cleanup_text(result: &CleanupResult) -> String {
     }
 }
 
-fn package_line(change: &PackageChange) -> String {
-    match change.kind {
-        ChangeKind::Added => format!("{} added ({})", change.name, change.new.join(", ")),
-        ChangeKind::Removed => format!("{} removed ({})", change.name, change.old.join(", ")),
-        ChangeKind::Changed => format!(
-            "{} {} -> {}",
-            change.name,
-            change.old.join(", "),
-            change.new.join(", ")
-        ),
-    }
-}
-
-fn commit_line(commit: &Commit) -> String {
-    let short = &commit.id[..commit.id.len().min(7)];
-    format!("{short} {}", commit.subject)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flake_updater_contracts::status::{
-        ClosureDiff, Popup, Progress, Relation, SetupInput, View,
-    };
+    use flake_updater_contracts::history::HistoryKind;
+    use flake_updater_contracts::status::{Popup, Progress, SetupInput, View};
 
     fn cleanup_with(keep: u32, choices: &[(u32, u32)]) -> Cleanup {
         Cleanup {
@@ -454,65 +729,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn later_buttons_group_into_one_slot_at_their_position() {
-        let buttons = vec![
-            button(Action::Update, "Update now"),
-            button(Action::Later1h, "1 hour"),
-            button(Action::Later4h, "4 hours"),
-            button(Action::LaterTomorrow, "Tomorrow"),
-        ];
-        let grouped = build_buttons(&buttons, Phase::Available, false);
-        assert_eq!(grouped.len(), 2);
-        assert!(matches!(grouped[0], DisplayButton::Single(_)));
-        match &grouped[1] {
-            DisplayButton::Later(group) => assert_eq!(group.len(), 3),
-            DisplayButton::Single(_) => panic!("expected a later group"),
-        }
-    }
-
-    #[test]
-    fn buttons_without_later_actions_stay_single() {
-        let buttons = vec![
-            button(Action::Retry, "Retry"),
-            button(Action::Close, "Close"),
-        ];
-        let grouped = build_buttons(&buttons, Phase::Failed, false);
-        assert_eq!(grouped.len(), 2);
-        assert!(
-            grouped
-                .iter()
-                .all(|item| matches!(item, DisplayButton::Single(_)))
-        );
-    }
-
-    #[test]
-    fn local_buttons_get_their_own_row_except_when_done() {
-        let buttons = vec![
-            button(Action::Retry, "Check again"),
-            button(Action::Test, "Test changes"),
-            button(Action::Switch, "Switch to changes"),
-        ];
-        let grouped = build_buttons(&buttons, Phase::Available, false);
-        let (local, rest) = split_local(grouped.clone(), Phase::Available);
-        assert_eq!(local.len(), 2);
-        assert_eq!(rest.len(), 1);
-
-        let (local_done, rest_done) = split_local(grouped, Phase::Done);
-        assert!(local_done.is_empty());
-        assert_eq!(rest_done.len(), 3);
-    }
-
-    #[test]
-    fn show_summary_is_appended_only_when_done_with_a_summary() {
-        let buttons = vec![button(Action::Close, "Close")];
-        let without = build_buttons(&buttons, Phase::Done, false);
-        assert_eq!(without.len(), 1);
-        let with = build_buttons(&buttons, Phase::Done, true);
-        assert_eq!(with.len(), 2);
-        match &with[1] {
-            DisplayButton::Single(action) => assert_eq!(action.action, ButtonAction::ShowSummary),
-            DisplayButton::Later(_) => panic!("Show summary must not be grouped"),
+    fn primary_button(action: Action, label: &str) -> Button {
+        Button {
+            action,
+            label: label.to_string(),
+            style: ButtonStyle::Primary,
         }
     }
 
@@ -542,89 +763,6 @@ mod tests {
     #[test]
     fn normalize_path_trims_whitespace() {
         assert_eq!(normalize_path("  ~/dotfiles  "), "~/dotfiles");
-    }
-
-    #[test]
-    fn format_size_picks_the_right_unit() {
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(1536), "1.5 KiB");
-        assert_eq!(
-            format_size(12 * 1024 * 1024 * 1024 + 300 * 1024 * 1024),
-            "12.3 GiB"
-        );
-    }
-
-    #[test]
-    fn summary_text_lists_packages_sizes_commits_and_failed_services() {
-        let summary = Summary {
-            old_revision: Some("a".repeat(40)),
-            new_revision: "b".repeat(40),
-            commits: vec![Commit {
-                id: "1234567890".to_string(),
-                subject: "Bump nixpkgs".to_string(),
-                author: "merrinx".to_string(),
-                time: 0,
-            }],
-            commits_total: 1,
-            closure: Some(ClosureDiff {
-                packages: vec![PackageChange {
-                    name: "hello".to_string(),
-                    kind: ChangeKind::Changed,
-                    old: vec!["2.12".to_string()],
-                    new: vec!["2.13".to_string()],
-                }],
-                old_size: 1024,
-                new_size: 2048,
-            }),
-            downloaded_bytes: 0,
-            failed_units: vec!["sshd.service".to_string()],
-            cleanup: Some(CleanupResult::default()),
-        };
-        let text = summary_text(&summary);
-        assert_eq!(text.size_line, "1.0 KiB -> 2.0 KiB");
-        assert_eq!(text.package_lines, vec!["hello 2.12 -> 2.13".to_string()]);
-        assert_eq!(text.commit_lines, vec!["1234567 Bump nixpkgs".to_string()]);
-        assert_eq!(text.failed_lines, vec!["sshd.service".to_string()]);
-    }
-
-    #[test]
-    fn summary_text_without_closure_reports_unknown_sizes() {
-        let summary = Summary {
-            old_revision: None,
-            new_revision: "b".repeat(40),
-            commits: Vec::new(),
-            commits_total: 0,
-            closure: None,
-            downloaded_bytes: 0,
-            failed_units: Vec::new(),
-            cleanup: None,
-        };
-        let text = summary_text(&summary);
-        assert_eq!(text.size_line, "Package sizes are unknown.");
-        assert!(text.package_lines.is_empty());
-        assert_eq!(text.cleanup_line, None);
-    }
-
-    #[test]
-    fn summary_text_shows_the_cleanup_result() {
-        let summary = Summary {
-            old_revision: None,
-            new_revision: "b".repeat(40),
-            commits: Vec::new(),
-            commits_total: 0,
-            closure: None,
-            downloaded_bytes: 0,
-            failed_units: Vec::new(),
-            cleanup: Some(CleanupResult {
-                removed: 9,
-                freed: Some("12.3 GiB".to_string()),
-            }),
-        };
-        let text = summary_text(&summary);
-        assert_eq!(
-            text.cleanup_line,
-            Some("Removed 9 generations, freed 12.3 GiB.".to_string())
-        );
     }
 
     #[test]
@@ -686,6 +824,501 @@ mod tests {
         CleanupSelection::default()
     }
 
+    // --- badge(), one test per condition ---
+
+    #[test]
+    fn badge_setup_without_choices_and_a_check_button_is_a_warning() {
+        let mut status = base_status(Phase::Setup);
+        status.view.buttons = vec![button(Action::Check, "Check")];
+        let found = badge(&status);
+        assert_eq!(found.tone, Tone::Warning);
+        assert_eq!(found.icon, "dialog-warning-symbolic");
+    }
+
+    #[test]
+    fn badge_setup_without_choices_or_busy_is_busy() {
+        let without_choices = base_status(Phase::Setup);
+        assert_eq!(badge(&without_choices).tone, Tone::Busy);
+
+        let mut busy = base_status(Phase::Setup);
+        busy.setup = Some(Setup {
+            choices: Vec::new(),
+            input: None,
+            busy: true,
+        });
+        assert_eq!(badge(&busy).tone, Tone::Busy);
+    }
+
+    #[test]
+    fn badge_other_setup_is_accent_folder() {
+        let mut status = base_status(Phase::Setup);
+        status.setup = Some(Setup {
+            choices: vec![SetupChoice {
+                path: "/home/user".to_string(),
+                configuration: "laptop".to_string(),
+                label: "home".to_string(),
+            }],
+            input: None,
+            busy: false,
+        });
+        let found = badge(&status);
+        assert_eq!(found.tone, Tone::Accent);
+        assert_eq!(found.icon, "folder-symbolic");
+    }
+
+    #[test]
+    fn badge_busy_operation_phases_are_busy() {
+        for phase in [
+            Phase::Cleaning,
+            Phase::Preparing,
+            Phase::Building,
+            Phase::Activating,
+            Phase::RollingBack,
+        ] {
+            assert_eq!(badge(&base_status(phase)).tone, Tone::Busy, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn badge_checking_in_idle_available_or_blocked_is_busy() {
+        for phase in [Phase::Idle, Phase::Available, Phase::Blocked] {
+            let mut status = base_status(phase);
+            status.checking = true;
+            assert_eq!(badge(&status).tone, Tone::Busy, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn badge_ready_is_accent_download() {
+        let found = badge(&base_status(Phase::Ready));
+        assert_eq!(found.tone, Tone::Accent);
+        assert_eq!(found.icon, "folder-download-symbolic");
+    }
+
+    #[test]
+    fn badge_available_is_accent_download() {
+        let found = badge(&base_status(Phase::Available));
+        assert_eq!(found.tone, Tone::Accent);
+        assert_eq!(found.icon, "folder-download-symbolic");
+    }
+
+    #[test]
+    fn badge_blocked_is_warning() {
+        let found = badge(&base_status(Phase::Blocked));
+        assert_eq!(found.tone, Tone::Warning);
+        assert_eq!(found.icon, "dialog-warning-symbolic");
+    }
+
+    #[test]
+    fn badge_failed_asking_for_a_password_is_accent_lock() {
+        let mut status = base_status(Phase::Failed);
+        status.view.title = "Password needed".to_string();
+        let found = badge(&status);
+        assert_eq!(found.tone, Tone::Accent);
+        assert_eq!(found.icon, "dialog-password-symbolic");
+    }
+
+    #[test]
+    fn badge_other_failed_is_error() {
+        let found = badge(&base_status(Phase::Failed));
+        assert_eq!(found.tone, Tone::Error);
+        assert_eq!(found.icon, "dialog-error-symbolic");
+    }
+
+    #[test]
+    fn badge_done_with_a_restart_button_is_warning() {
+        let mut status = base_status(Phase::Done);
+        status.view.buttons = vec![button(Action::Restart, "Restart now")];
+        let found = badge(&status);
+        assert_eq!(found.tone, Tone::Warning);
+        assert_eq!(found.icon, "view-refresh-symbolic");
+    }
+
+    #[test]
+    fn badge_done_with_failed_services_is_warning_unless_restored() {
+        let mut failed = base_status(Phase::Done);
+        failed.summary = Some(summary_with_failed_units());
+        assert_eq!(badge(&failed).tone, Tone::Warning);
+
+        let mut restored = base_status(Phase::Done);
+        restored.summary = Some(summary_with_failed_units());
+        restored.view.title = "Previous system restored".to_string();
+        assert_eq!(badge(&restored).tone, Tone::Success);
+    }
+
+    #[test]
+    fn badge_other_done_is_success() {
+        let found = badge(&base_status(Phase::Done));
+        assert_eq!(found.tone, Tone::Success);
+        assert_eq!(found.icon, "object-select-symbolic");
+    }
+
+    #[test]
+    fn badge_idle_with_a_check_error_is_warning() {
+        let mut status = base_status(Phase::Idle);
+        status.last_check_error = Some("network error".to_string());
+        assert_eq!(badge(&status).tone, Tone::Warning);
+    }
+
+    #[test]
+    fn badge_idle_up_to_date_is_success() {
+        let mut status = base_status(Phase::Idle);
+        status.relation = Relation::UpToDate;
+        let found = badge(&status);
+        assert_eq!(found.tone, Tone::Success);
+        assert_eq!(found.icon, "object-select-symbolic");
+    }
+
+    #[test]
+    fn badge_idle_behind_or_unknown_is_accent_download() {
+        for relation in [
+            Relation::Behind,
+            Relation::UnknownRevision,
+            Relation::UnknownCommit,
+        ] {
+            let mut status = base_status(Phase::Idle);
+            status.relation = relation;
+            let found = badge(&status);
+            assert_eq!(found.tone, Tone::Accent, "{relation:?}");
+            assert_eq!(found.icon, "folder-download-symbolic", "{relation:?}");
+        }
+    }
+
+    #[test]
+    fn badge_idle_diverged_or_unchecked_is_accent_download() {
+        for relation in [Relation::Diverged, Relation::Unchecked] {
+            let mut status = base_status(Phase::Idle);
+            status.relation = relation;
+            let found = badge(&status);
+            assert_eq!(found.tone, Tone::Accent, "{relation:?}");
+            assert_eq!(found.icon, "folder-download-symbolic", "{relation:?}");
+        }
+    }
+
+    fn summary_with_failed_units() -> Summary {
+        Summary {
+            old_revision: None,
+            new_revision: "b".repeat(40),
+            commits: Vec::new(),
+            commits_total: 0,
+            closure: None,
+            downloaded_bytes: 0,
+            failed_units: vec!["sshd.service".to_string()],
+            cleanup: None,
+        }
+    }
+
+    fn history_entry(result: HistoryResult, failed_units: Vec<String>) -> HistoryEntry {
+        HistoryEntry {
+            id: "1".to_string(),
+            time: 0,
+            kind: HistoryKind::Update,
+            result,
+            summary: Summary {
+                old_revision: Some("a".repeat(40)),
+                new_revision: "b".repeat(40),
+                commits: Vec::new(),
+                commits_total: 0,
+                closure: None,
+                downloaded_bytes: 0,
+                failed_units,
+                cleanup: None,
+            },
+            error: None,
+        }
+    }
+
+    #[test]
+    fn history_badge_failed_is_error() {
+        let found = history_badge(&history_entry(HistoryResult::Failed, Vec::new()));
+        assert_eq!(found.tone, Tone::Error);
+        assert_eq!(found.icon, "dialog-error-symbolic");
+    }
+
+    #[test]
+    fn history_badge_with_failed_units_is_warning() {
+        let found = history_badge(&history_entry(
+            HistoryResult::Installed,
+            vec!["sshd.service".to_string()],
+        ));
+        assert_eq!(found.tone, Tone::Warning);
+        assert_eq!(found.icon, "dialog-warning-symbolic");
+    }
+
+    #[test]
+    fn history_badge_next_boot_is_accent_restart() {
+        let found = history_badge(&history_entry(HistoryResult::NextBoot, Vec::new()));
+        assert_eq!(found.tone, Tone::Accent);
+        assert_eq!(found.icon, "view-refresh-symbolic");
+    }
+
+    #[test]
+    fn history_badge_other_is_success() {
+        let found = history_badge(&history_entry(HistoryResult::Installed, Vec::new()));
+        assert_eq!(found.tone, Tone::Success);
+        assert_eq!(found.icon, "object-select-symbolic");
+    }
+
+    #[test]
+    fn newest_first_reverses_the_storage_order() {
+        let first = history_entry(HistoryResult::Installed, Vec::new());
+        let mut second = history_entry(HistoryResult::Failed, Vec::new());
+        second.id = "2".to_string();
+        let mut third = history_entry(HistoryResult::NextBoot, Vec::new());
+        third.id = "3".to_string();
+        let entries = vec![first.clone(), second.clone(), third.clone()];
+        assert_eq!(newest_first(entries), vec![third, second, first]);
+    }
+
+    #[test]
+    fn main_labels_fit_two_columns_allows_the_longest_button_used_two_up() {
+        assert!(main_labels_fit_two_columns(&[
+            "Install at next boot",
+            "Later"
+        ]));
+    }
+
+    #[test]
+    fn main_labels_fit_two_columns_rejects_a_longer_label() {
+        assert!(!main_labels_fit_two_columns(&[
+            "Install at next boot, right now"
+        ]));
+    }
+
+    // --- group_actions(), one test per group ---
+
+    #[test]
+    fn group_actions_pulls_out_the_first_primary_button() {
+        let buttons = vec![
+            primary_button(Action::Update, "Install now"),
+            button(Action::Cancel, "Cancel"),
+        ];
+        let groups = group_actions(&buttons, Phase::Ready, false);
+        assert_eq!(
+            groups.primary.map(|action| action.action),
+            Some(ButtonAction::Daemon(Action::Update))
+        );
+        assert_eq!(groups.main.len(), 1);
+    }
+
+    #[test]
+    fn group_actions_appends_show_summary_to_main_only_when_done() {
+        let buttons = vec![button(Action::Close, "Close")];
+        let without = group_actions(&buttons, Phase::Done, false);
+        assert_eq!(without.main.len(), 1);
+        let with = group_actions(&buttons, Phase::Done, true);
+        assert_eq!(with.main.len(), 2);
+        assert_eq!(with.main[1].action, ButtonAction::ShowSummary);
+
+        let ready = group_actions(&buttons, Phase::Ready, true);
+        assert_eq!(ready.main.len(), 1);
+    }
+
+    #[test]
+    fn group_actions_collects_later_buttons_into_their_own_group() {
+        let buttons = vec![
+            button(Action::Update, "Update now"),
+            button(Action::Later1h, "1 hour"),
+            button(Action::Later4h, "4 hours"),
+            button(Action::LaterTomorrow, "Tomorrow"),
+        ];
+        let groups = group_actions(&buttons, Phase::Available, false);
+        assert_eq!(groups.main.len(), 1);
+        assert_eq!(groups.later.len(), 3);
+    }
+
+    #[test]
+    fn group_actions_collects_test_and_switch_into_local_unless_primary() {
+        let buttons = vec![
+            button(Action::Retry, "Check again"),
+            button(Action::Test, "Test changes"),
+            primary_button(Action::Switch, "Switch to changes"),
+        ];
+        let groups = group_actions(&buttons, Phase::Done, false);
+        assert_eq!(
+            groups.primary.map(|action| action.action),
+            Some(ButtonAction::Daemon(Action::Switch))
+        );
+        assert_eq!(groups.local.len(), 1);
+        assert_eq!(groups.main.len(), 1);
+    }
+
+    #[test]
+    fn group_actions_sends_setup_and_outside_roll_back_to_the_footer() {
+        let buttons = vec![
+            button(Action::Setup, "Choose another folder"),
+            button(Action::RollBack, "Roll back"),
+            button(Action::Hide, "Not now"),
+        ];
+        let groups = group_actions(&buttons, Phase::Available, false);
+        assert_eq!(groups.footer.len(), 2);
+        assert_eq!(groups.main.len(), 1);
+    }
+
+    #[test]
+    fn group_actions_keeps_roll_back_in_main_for_failed_and_done() {
+        let buttons = vec![button(Action::RollBack, "Roll back")];
+        for phase in [Phase::Failed, Phase::Done] {
+            let groups = group_actions(&buttons, phase, false);
+            assert!(groups.footer.is_empty(), "{phase:?}");
+            assert_eq!(groups.main.len(), 1, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn split_details_separates_warnings_from_the_rest() {
+        let details = vec![
+            "On battery, 34%.".to_string(),
+            "Warning: something else.".to_string(),
+            "Metered connection.".to_string(),
+            "A restart is needed to finish this update.".to_string(),
+        ];
+        let (warnings, rest) = split_details(&details);
+        assert_eq!(warnings.len(), 3);
+        assert_eq!(
+            rest,
+            vec!["A restart is needed to finish this update.".to_string()]
+        );
+    }
+
+    fn closure_with(changes: Vec<PackageChange>, old_size: u64, new_size: u64) -> ClosureDiff {
+        ClosureDiff {
+            packages: changes,
+            old_size,
+            new_size,
+        }
+    }
+
+    fn package(name: &str, kind: ChangeKind) -> PackageChange {
+        PackageChange {
+            name: name.to_string(),
+            kind,
+            old: vec!["1".to_string()],
+            new: vec!["2".to_string()],
+        }
+    }
+
+    fn summary_with_closure(closure: Option<ClosureDiff>) -> Summary {
+        Summary {
+            old_revision: Some("a".repeat(40)),
+            new_revision: "b".repeat(40),
+            commits: Vec::new(),
+            commits_total: 0,
+            closure,
+            downloaded_bytes: 0,
+            failed_units: Vec::new(),
+            cleanup: None,
+        }
+    }
+
+    #[test]
+    fn summary_head_counts_leave_out_zero_parts() {
+        let closure = closure_with(
+            vec![
+                package("a", ChangeKind::Added),
+                package("b", ChangeKind::Added),
+                package("c", ChangeKind::Added),
+            ],
+            0,
+            0,
+        );
+        let head = summary_head(&summary_with_closure(Some(closure)));
+        assert_eq!(head.counts, "3 added");
+    }
+
+    #[test]
+    fn summary_head_counts_join_changed_added_removed_in_order() {
+        let mut changes = Vec::new();
+        for _ in 0..12 {
+            changes.push(package("x", ChangeKind::Changed));
+        }
+        for _ in 0..3 {
+            changes.push(package("y", ChangeKind::Added));
+        }
+        changes.push(package("z", ChangeKind::Removed));
+        let closure = closure_with(changes, 0, 0);
+        let head = summary_head(&summary_with_closure(Some(closure)));
+        assert_eq!(head.counts, "12 changed, 3 added, 1 removed");
+    }
+
+    #[test]
+    fn summary_head_without_a_closure_has_no_package_changes_and_no_size_change() {
+        let head = summary_head(&summary_with_closure(None));
+        assert_eq!(head.counts, "");
+        assert_eq!(head.size, "");
+        assert_eq!(head.total, "Package sizes are unknown.");
+    }
+
+    #[test]
+    fn summary_head_reports_no_size_change_when_sizes_are_equal() {
+        let closure = closure_with(Vec::new(), 2048, 2048);
+        let head = summary_head(&summary_with_closure(Some(closure)));
+        assert_eq!(head.size, "No size change");
+    }
+
+    #[test]
+    fn summary_head_formats_a_growing_and_a_shrinking_size() {
+        let growing = closure_with(Vec::new(), 0, 35_651_584);
+        let head = summary_head(&summary_with_closure(Some(growing)));
+        assert_eq!(head.size, "+34.0 MiB");
+
+        let shrinking = closure_with(Vec::new(), 1_288_490_189, 0);
+        let head = summary_head(&summary_with_closure(Some(shrinking)));
+        assert_eq!(head.size, "-1.2 GiB");
+    }
+
+    #[test]
+    fn summary_rows_lists_headings_packages_commits_units_and_cleanup() {
+        let summary = Summary {
+            old_revision: Some("a".repeat(40)),
+            new_revision: "b".repeat(40),
+            commits: vec![Commit {
+                id: "1234567890".to_string(),
+                subject: "Bump nixpkgs".to_string(),
+                author: "merrinx".to_string(),
+                time: 0,
+            }],
+            commits_total: 1,
+            closure: Some(closure_with(
+                vec![PackageChange {
+                    name: "hello".to_string(),
+                    kind: ChangeKind::Changed,
+                    old: vec!["2.12".to_string()],
+                    new: vec!["2.13".to_string()],
+                }],
+                1024,
+                2048,
+            )),
+            downloaded_bytes: 0,
+            failed_units: vec!["sshd.service".to_string()],
+            cleanup: Some(CleanupResult {
+                removed: 9,
+                freed: Some("12.3 GiB".to_string()),
+            }),
+        };
+        let rows = summary_rows(&summary);
+        assert_eq!(
+            rows,
+            vec![
+                SummaryRow::Header("Packages"),
+                SummaryRow::Package {
+                    name: "hello".to_string(),
+                    value: "2.12 -> 2.13".to_string(),
+                    change: ChangeKind::Changed,
+                    full: "hello 2.12 -> 2.13".to_string(),
+                },
+                SummaryRow::Header("Commits"),
+                SummaryRow::Commit {
+                    id: "1234567".to_string(),
+                    subject: "Bump nixpkgs".to_string(),
+                },
+                SummaryRow::Header("Failed services"),
+                SummaryRow::Unit("sshd.service".to_string()),
+                SummaryRow::Cleanup("Removed 9 generations, freed 12.3 GiB.".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn structure_is_unchanged_when_only_progress_or_message_text_changes() {
         let mut building = base_status(Phase::Building);
@@ -725,6 +1358,20 @@ mod tests {
         assert_ne!(
             structure(&a, false, &no_selection()),
             structure(&b, false, &no_selection())
+        );
+    }
+
+    #[test]
+    fn structure_is_equal_across_a_tone_change() {
+        let mut password_needed = base_status(Phase::Failed);
+        password_needed.view.title = "Password needed".to_string();
+        let mut other_failure = base_status(Phase::Failed);
+        other_failure.view.title = "Something else".to_string();
+        // Different titles give different tones (accent vs error) but the
+        // same page and no buttons, so the structure must still match.
+        assert_eq!(
+            structure(&password_needed, false, &no_selection()),
+            structure(&other_failure, false, &no_selection())
         );
     }
 
@@ -815,6 +1462,24 @@ mod tests {
         let mut none_offered = available;
         none_offered.cleanup = None;
         assert_ne!(unchecked, structure(&none_offered, false, &no_selection()));
+    }
+
+    #[test]
+    fn structure_tracks_warnings_and_which_summary_is_shown() {
+        let mut with_warning = base_status(Phase::Available);
+        with_warning.view.details = vec!["On battery.".to_string()];
+        let mut without_warning = base_status(Phase::Available);
+        without_warning.view.details = vec!["A restart is needed.".to_string()];
+        assert_ne!(
+            structure(&with_warning, false, &no_selection()),
+            structure(&without_warning, false, &no_selection())
+        );
+
+        let mut done = base_status(Phase::Done);
+        done.summary = Some(summary_with_closure(None));
+        let closed = structure(&done, false, &no_selection());
+        let opened = structure(&done, true, &no_selection());
+        assert_ne!(closed, opened);
     }
 
     #[test]
