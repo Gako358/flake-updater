@@ -22,16 +22,23 @@ pub fn build(
         .sensitive(enabled)
         .build();
 
-    for choice in view.choices {
-        let row = adw::ActionRow::builder()
-            .title(&choice.label)
-            .activatable(true)
-            .build();
-        let callback = on_choose.clone();
-        let path = choice.path.clone();
-        let configuration = choice.configuration.clone();
-        row.connect_activated(move |_| callback(path.clone(), configuration.clone()));
-        container.append(&row);
+    if !view.choices.is_empty() {
+        // `ActionRow` only activates on click inside a `ListBox`, which is what
+        // `PreferencesGroup` provides internally.
+        let group = adw::PreferencesGroup::new();
+        for choice in view.choices {
+            let row = adw::ActionRow::builder()
+                .title(&choice.label)
+                .use_markup(false)
+                .activatable(true)
+                .build();
+            let callback = on_choose.clone();
+            let path = choice.path.clone();
+            let configuration = choice.configuration.clone();
+            row.connect_activated(move |_| callback(path.clone(), configuration.clone()));
+            group.add(&row);
+        }
+        container.append(&group);
     }
 
     if view.show_input {
