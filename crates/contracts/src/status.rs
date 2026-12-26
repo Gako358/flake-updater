@@ -13,6 +13,9 @@ pub enum Phase {
     Cleaning,
     Preparing,
     Building,
+    /// Only ever used in `Status`, never in `State`: a finished build is
+    /// `State.ready` while `State.phase` stays `Available`.
+    Ready,
     Activating,
     RollingBack,
     Done,
@@ -180,8 +183,8 @@ pub struct Summary {
 }
 
 /// Strings: check setup update test switch later-1h later-4h later-tomorrow cancel retry
-/// roll-back restart show hide close clean-<N> update-clean-<N> skip-clean. N is 2 to 99 without
-/// leading zeros.
+/// roll-back restart show hide close clean-<N> update-clean-<N> skip-clean install
+/// install-at-boot. N is 2 to 99 without leading zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Action {
@@ -203,6 +206,8 @@ pub enum Action {
     Clean(u32),
     UpdateClean(u32),
     SkipClean,
+    Install,
+    InstallAtBoot,
 }
 
 impl std::fmt::Display for Action {
@@ -226,6 +231,8 @@ impl std::fmt::Display for Action {
             Action::Clean(keep) => write!(f, "clean-{keep}"),
             Action::UpdateClean(keep) => write!(f, "update-clean-{keep}"),
             Action::SkipClean => f.write_str("skip-clean"),
+            Action::Install => f.write_str("install"),
+            Action::InstallAtBoot => f.write_str("install-at-boot"),
         }
     }
 }
@@ -262,6 +269,8 @@ impl std::str::FromStr for Action {
             "hide" => Ok(Action::Hide),
             "close" => Ok(Action::Close),
             "skip-clean" => Ok(Action::SkipClean),
+            "install" => Ok(Action::Install),
+            "install-at-boot" => Ok(Action::InstallAtBoot),
             _ => {
                 if let Some(keep) = value.strip_prefix("update-clean-") {
                     parse_keep(keep).map(Action::UpdateClean)
@@ -369,6 +378,8 @@ mod tests {
             Action::Clean(99),
             Action::UpdateClean(2),
             Action::SkipClean,
+            Action::Install,
+            Action::InstallAtBoot,
         ];
         for action in actions {
             let text = action.to_string();

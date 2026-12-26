@@ -24,6 +24,7 @@ fn ctx() -> Context {
         kind: TargetKind::Nixos,
         preset: false,
         selection_valid: true,
+        review: false,
     }
 }
 
@@ -68,6 +69,7 @@ fn operation() -> Operation {
         summary: None,
         roll_back_available: false,
         rolled_back: false,
+        at_boot: false,
     }
 }
 
@@ -506,7 +508,8 @@ fn build_finished_new_toplevel_goes_activating() {
         effects,
         vec![Effect::Activate {
             operation_id: "op-1".to_string(),
-            toplevel: "/nix/store/new".to_string()
+            toplevel: "/nix/store/new".to_string(),
+            at_boot: false
         }]
     );
 }
@@ -812,7 +815,8 @@ fn retry_from_failed_authorize_uses_a_new_operation_id_without_rebuild() {
         effects,
         vec![Effect::Activate {
             operation_id: "fresh-1".to_string(),
-            toplevel: "/nix/store/new".to_string()
+            toplevel: "/nix/store/new".to_string(),
+            at_boot: false
         }]
     );
 }
@@ -853,6 +857,10 @@ fn roll_back_action_from_done_with_failed_units_when_available() {
     let mut state = base_state();
     state.phase = Phase::Done;
     state.operation = Some(Operation {
+        roll_back_available: true,
+        ..operation()
+    });
+    state.rollback = Some(Operation {
         roll_back_available: true,
         ..operation()
     });
@@ -1884,7 +1892,7 @@ fn hide_while_setup_without_valid_selection_stays_in_setup() {
 // --- Recovery on Event::Started -------------------------------------------
 
 #[test]
-fn recovery_idle_is_kept_and_roll_back_available_resets_after_reboot() {
+fn recovery_idle_is_kept_and_roll_back_available_survives_a_reboot() {
     let mut state = base_state();
     state.phase = Phase::Idle;
     state.boot_id = "old-boot".to_string();
@@ -1895,11 +1903,15 @@ fn recovery_idle_is_kept_and_roll_back_available_resets_after_reboot() {
     });
     let _ = step(&mut state, Event::Started, &ctx()).unwrap();
     assert_eq!(state.phase, Phase::Idle);
-    assert!(!state.operation.as_ref().unwrap().roll_back_available);
-    // recorded_id must also be cleared: otherwise an early-failing retry
-    // after the reboot would offer a roll back the helper no longer
-    // remembers.
-    assert_eq!(state.operation.as_ref().unwrap().recorded_id, None);
+    // roll_back_available and recorded_id are no longer cleared by a
+    // reboot, but the migration onto `rollback` only runs on the same
+    // boot, since the helper's own record would be gone after one.
+    assert!(state.operation.as_ref().unwrap().roll_back_available);
+    assert_eq!(
+        state.operation.as_ref().unwrap().recorded_id,
+        Some("op-A".to_string())
+    );
+    assert_eq!(state.rollback, None);
 }
 
 #[test]
@@ -2998,7 +3010,8 @@ fn a_local_switch_records_revision_and_tree_and_keeps_the_snooze() {
         effects,
         vec![Effect::Activate {
             operation_id: "op-1".to_string(),
-            toplevel: "/nix/store/new".to_string()
+            toplevel: "/nix/store/new".to_string(),
+            at_boot: false
         }]
     );
 

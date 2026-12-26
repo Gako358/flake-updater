@@ -1,3 +1,4 @@
+use flake_updater_contracts::conditions::Conditions;
 use flake_updater_contracts::config::{Selection, TargetKind};
 use flake_updater_contracts::generations::{Generation, GenerationSet};
 use flake_updater_contracts::state::{
@@ -17,6 +18,8 @@ fn info(kind: TargetKind, preset: bool) -> StatusInfo {
         name: "host".to_string(),
         keep_generations: 2,
         last_check_text: None,
+        conditions: Conditions::default(),
+        restart_after_install: false,
     }
 }
 
@@ -68,6 +71,7 @@ fn operation_with_kind(kind: OperationKind) -> Operation {
         summary: None,
         roll_back_available: false,
         rolled_back: false,
+        at_boot: false,
     }
 }
 
@@ -555,6 +559,7 @@ fn done_without_failed_units() {
             rolled_back: false,
             roll_back_id: None,
             recorded_id: None,
+            at_boot: false,
         }),
         ..Default::default()
     };
@@ -566,35 +571,38 @@ fn done_without_failed_units() {
 
 #[test]
 fn done_with_failed_units_is_plural_and_offers_roll_back() {
+    let operation = Operation {
+        id: "op".to_string(),
+        kind: OperationKind::Update,
+        tree: None,
+        target: Target {
+            revision: "deadbeef".to_string(),
+            commits: vec![],
+            commits_total: 0,
+        },
+        old_revision: None,
+        toplevel: None,
+        previous_toplevel: None,
+        summary: Some(Summary {
+            old_revision: None,
+            new_revision: "deadbeef".to_string(),
+            commits: vec![],
+            commits_total: 0,
+            closure: None,
+            downloaded_bytes: 0,
+            failed_units: vec!["a.service".to_string(), "b.service".to_string()],
+            cleanup: None,
+        }),
+        roll_back_available: true,
+        rolled_back: false,
+        roll_back_id: None,
+        recorded_id: None,
+        at_boot: false,
+    };
     let state = State {
         phase: Phase::Done,
-        operation: Some(Operation {
-            id: "op".to_string(),
-            kind: OperationKind::Update,
-            tree: None,
-            target: Target {
-                revision: "deadbeef".to_string(),
-                commits: vec![],
-                commits_total: 0,
-            },
-            old_revision: None,
-            toplevel: None,
-            previous_toplevel: None,
-            summary: Some(Summary {
-                old_revision: None,
-                new_revision: "deadbeef".to_string(),
-                commits: vec![],
-                commits_total: 0,
-                closure: None,
-                downloaded_bytes: 0,
-                failed_units: vec!["a.service".to_string(), "b.service".to_string()],
-                cleanup: None,
-            }),
-            roll_back_available: true,
-            rolled_back: false,
-            roll_back_id: None,
-            recorded_id: None,
-        }),
+        operation: Some(operation.clone()),
+        rollback: Some(operation),
         ..Default::default()
     };
     let status_info = info(TargetKind::Nixos, false);
@@ -647,6 +655,7 @@ fn done_rolled_back() {
             rolled_back: true,
             roll_back_id: None,
             recorded_id: None,
+            at_boot: false,
         }),
         ..Default::default()
     };
@@ -709,6 +718,7 @@ fn failed_activate_offers_roll_back_when_available() {
             rolled_back: false,
             roll_back_id: None,
             recorded_id: None,
+            at_boot: false,
         }),
         ..Default::default()
     };
@@ -750,6 +760,7 @@ fn failed_roll_back_does_not_offer_roll_back_again() {
             rolled_back: false,
             roll_back_id: None,
             recorded_id: None,
+            at_boot: false,
         }),
         ..Default::default()
     };

@@ -2,6 +2,7 @@
 //! interface, and the rate limiter for `StatusChanged`.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use flake_updater_contracts::names::DAEMON_PATH;
@@ -29,12 +30,18 @@ pub enum DaemonError {
 pub struct DaemonInterface {
     pub requests: mpsc::UnboundedSender<Request>,
     pub status: tokio::sync::watch::Receiver<String>,
+    pub history_path: PathBuf,
 }
 
 #[interface(name = "io.github.gako358.FlakeUpdater1")]
 impl DaemonInterface {
     async fn get_status(&self) -> String {
         self.status.borrow().clone()
+    }
+
+    async fn get_history(&self) -> String {
+        let entries = crate::history::load(&self.history_path).entries;
+        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
     }
 
     async fn invoke(&self, action: String) -> Result<(), DaemonError> {
@@ -147,6 +154,7 @@ impl Default for SignalLimiter {
 )]
 pub trait FlakeUpdater1 {
     fn get_status(&self) -> zbus::Result<String>;
+    fn get_history(&self) -> zbus::Result<String>;
     fn invoke(&self, action: &str) -> zbus::Result<()>;
     fn choose(&self, path: &str, configuration: &str) -> zbus::Result<()>;
 

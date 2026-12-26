@@ -1,6 +1,7 @@
-use flake_updater_contracts::activation::ActivationOutcome;
+use flake_updater_contracts::activation::{ActivationOutcome, ActivationReport};
 use flake_updater_contracts::config::{TargetKind, Ui};
 use flake_updater_contracts::generations::MIN_KEEP;
+use flake_updater_contracts::history::{HistoryEntry, HistoryKind, HistoryResult, reversed};
 use flake_updater_contracts::state::{
     ActivationRecord, BuildFailure, BuildOutcome, Context, Effect, Event, Fullscreen, LocalChanges,
     Operation, OperationKind, PendingBoot, SetupError, SetupOutcome, SetupState, State, Target,
@@ -16,7 +17,17 @@ use crate::InvalidAction;
 /// the action was valid, so that `state` is left untouched on `InvalidAction`.
 pub fn step(state: &mut State, event: Event, ctx: &Context) -> Result<Vec<Effect>, InvalidAction> {
     let mut working = state.clone();
-    let effects = apply(&mut working, event, ctx)?;
+    let was_ready = working.ready;
+    let mut effects = apply(&mut working, event, ctx)?;
+    // Any move away from `Available` drops a ready build that a handler
+    // did not already account for. `Activating` keeps the link for the
+    // activation that is about to run.
+    if was_ready && working.phase != Phase::Available {
+        working.ready = false;
+        if working.phase != Phase::Activating && !effects.contains(&Effect::RemoveOutLink) {
+            effects.insert(0, Effect::RemoveOutLink);
+        }
+    }
     *state = working;
     Ok(effects)
 }
@@ -60,6 +71,10 @@ fn apply(state: &mut State, event: Event, ctx: &Context) -> Result<Vec<Effect>, 
         } => handle_choose(state, ctx, path, configuration),
         Event::SetupChecked(result) => Ok(handle_setup_checked(state, ctx, result)),
         Event::LocalInspected(changes) => Ok(handle_local_inspected(state, changes)),
+        Event::ProfileRead(path) => Ok(handle_profile_read(state, path)),
+        Event::RollBackUnavailable { message } => {
+            Ok(handle_roll_back_unavailable(state, ctx, message))
+        }
     }
 }
 
@@ -143,6 +158,7 @@ fn new_operation(state: &State, ctx: &Context, kind: OperationKind, target: Targ
         summary: None,
         roll_back_available: false,
         rolled_back: false,
+        at_boot: false,
     }
 }
 
@@ -221,12 +237,86 @@ fn record_profile_change(
     operation.roll_back_available = profile_changed || operation.recorded_id.is_some();
 }
 
+/// A copy of the finished operation becomes the lasting roll back offer,
+/// after its summary is complete.
+fn set_rollback_offer(state: &mut State) {
+    if let Some(operation) = state.operation.as_ref() {
+        state.rollback = Some(operation.clone());
+    }
+}
+
+/// Ends the lasting offer. `operation.roll_back_available` is also cleared
+/// outside `Failed`, so the `Started` migration cannot bring the offer back
+/// from a stale operation.
+fn end_rollback_offer(state: &mut State) {
+    state.rollback = None;
+    if state.phase != Phase::Failed
+        && let Some(operation) = state.operation.as_mut()
+    {
+        operation.roll_back_available = false;
+    }
+}
+
+fn summary_or_fallback(operation: &Operation) -> Summary {
+    operation.summary.clone().unwrap_or_else(|| Summary {
+        old_revision: operation.old_revision.clone(),
+        new_revision: operation.target.revision.clone(),
+        commits: operation.target.commits.clone(),
+        commits_total: operation.target.commits_total,
+        closure: None,
+        downloaded_bytes: 0,
+        failed_units: Vec::new(),
+        cleanup: None,
+    })
+}
+
+/// One `HistoryEntry` for a finished or failed update or switch.
+fn history_entry_for_operation(
+    operation: &Operation,
+    ctx: &Context,
+    result: HistoryResult,
+    error: Option<String>,
+) -> HistoryEntry {
+    let kind = match operation.kind {
+        OperationKind::Update => HistoryKind::Update,
+        OperationKind::Switch => HistoryKind::Switch,
+        OperationKind::Test => HistoryKind::Update,
+    };
+    HistoryEntry {
+        id: operation.id.clone(),
+        time: ctx.now,
+        kind,
+        result,
+        summary: summary_or_fallback(operation),
+        error,
+    }
+}
+
+/// One `HistoryEntry` for a roll back that ran, using the reversed summary
+/// and the roll back's own id.
+fn history_entry_for_roll_back(
+    operation: &Operation,
+    ctx: &Context,
+    result: HistoryResult,
+    error: Option<String>,
+) -> HistoryEntry {
+    HistoryEntry {
+        id: operation.roll_back_id.clone().unwrap_or_default(),
+        time: ctx.now,
+        kind: HistoryKind::RollBack,
+        result,
+        summary: reversed(&summary_or_fallback(operation)),
+        error,
+    }
+}
+
 fn check_effect(state: &State) -> Effect {
     let assume_revision = state
         .pending_boot
         .as_ref()
         .filter(|pending| pending.boot_id == state.boot_id)
-        .map(|pending| pending.revision.clone());
+        .map(|pending| pending.revision.clone())
+        .filter(|revision| !revision.is_empty());
     Effect::Check { assume_revision }
 }
 
@@ -318,6 +408,10 @@ fn finish_cleaning(
 
 fn notify_text(state: &State, ctx: &Context) -> (String, String) {
     match state.phase {
+        Phase::Available if state.ready => (
+            "Update is ready to install".to_string(),
+            "Choose when to install it.".to_string(),
+        ),
         Phase::Available => (
             "System update available".to_string(),
             "An update is available.".to_string(),
@@ -327,10 +421,23 @@ fn notify_text(state: &State, ctx: &Context) -> (String, String) {
             "An update needs your attention.".to_string(),
         ),
         Phase::Done => match operation_kind(state) {
-            OperationKind::Update => (
-                "Update installed".to_string(),
-                "The update finished.".to_string(),
-            ),
+            OperationKind::Update => {
+                let rolled_back = state
+                    .operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.rolled_back);
+                if rolled_back {
+                    (
+                        "Previous system restored".to_string(),
+                        "This update will not be offered again.".to_string(),
+                    )
+                } else {
+                    (
+                        "Update installed".to_string(),
+                        "The update finished.".to_string(),
+                    )
+                }
+            }
             OperationKind::Test => (
                 "Test passed".to_string(),
                 "Your local changes can be installed.".to_string(),
@@ -358,6 +465,15 @@ fn notify_text(state: &State, ctx: &Context) -> (String, String) {
                 }
             }
         },
+        Phase::Failed
+            if state.failure.as_ref().map(|failure| failure.stage)
+                == Some(FailureStage::RollBack) =>
+        {
+            (
+                "Roll back failed".to_string(),
+                "The previous system was not restored.".to_string(),
+            )
+        }
         Phase::Failed => match operation_kind(state) {
             OperationKind::Update => (
                 "Update failed".to_string(),
@@ -414,15 +530,10 @@ fn handle_started(state: &mut State, ctx: &Context) -> Vec<Effect> {
         state.phase = Phase::Idle;
     } else {
         match state.phase {
-            Phase::Idle | Phase::Available | Phase::Blocked | Phase::Failed => {
-                if rebooted && let Some(operation) = state.operation.as_mut() {
-                    // Clear recorded_id too: otherwise a retry that fails
-                    // early (before touching the profile again) would still
-                    // offer a roll back the helper no longer has a record of.
-                    operation.roll_back_available = false;
-                    operation.recorded_id = None;
-                }
-            }
+            // roll_back_available and recorded_id survive a reboot; see
+            // the migration below for what that enables.
+            Phase::Idle | Phase::Available | Phase::Blocked | Phase::Failed => {}
+            Phase::Ready => {}
             Phase::Preparing => {
                 state.phase = Phase::Available;
                 maybe_hold(state, &mut effects);
@@ -481,6 +592,21 @@ fn handle_started(state: &mut State, ctx: &Context) -> Vec<Effect> {
             }
             Phase::Setup => {}
         }
+    }
+
+    // An older daemon tracked a roll back offer only on the operation
+    // itself; migrate it onto `rollback` so it is not orphaned. Only on
+    // the same boot: after an actual reboot, the helper's record in /run
+    // is gone, so offering it here would only let the user hit "Roll
+    // back" and have it fail.
+    if !rebooted
+        && state.rollback.is_none()
+        && state
+            .operation
+            .as_ref()
+            .is_some_and(|operation| operation.roll_back_available)
+    {
+        state.rollback = state.operation.clone();
     }
 
     state.next_check = state.next_check.min(ctx.now + 60);
@@ -566,6 +692,9 @@ fn handle_invoke(
             state.focus = true;
             state.notified = false;
             let mut effects = vec![Effect::OpenApp];
+            if state.rollback.is_some() {
+                effects.push(Effect::ReadGenerations);
+            }
             inspect_local(state, &mut effects);
             Ok(effects)
         }
@@ -613,7 +742,7 @@ fn handle_invoke(
             Ok(vec![Effect::FindFolders, Effect::OpenApp])
         }
         Action::Update => {
-            let valid = state.phase == Phase::Available
+            let valid = (state.phase == Phase::Available && !state.ready)
                 || (state.phase == Phase::Idle && state.target.is_some());
             if !valid {
                 return Err(InvalidAction(action));
@@ -622,6 +751,56 @@ fn handle_invoke(
             let mut effects = Vec::new();
             start_update(state, ctx, &mut effects);
             Ok(effects)
+        }
+        Action::Install => {
+            if !state.ready {
+                return Err(InvalidAction(action));
+            }
+            let operation_id = state
+                .operation
+                .as_ref()
+                .map(|operation| operation.id.clone())
+                .unwrap_or_default();
+            let toplevel = state
+                .operation
+                .as_ref()
+                .and_then(|operation| operation.toplevel.clone())
+                .unwrap_or_default();
+            if let Some(operation) = state.operation.as_mut() {
+                operation.at_boot = false;
+            }
+            state.phase = Phase::Activating;
+            state.awaiting_password = ctx.kind == TargetKind::Nixos;
+            Ok(vec![Effect::Activate {
+                operation_id,
+                toplevel,
+                at_boot: false,
+            }])
+        }
+        Action::InstallAtBoot => {
+            if !state.ready || ctx.kind != TargetKind::Nixos {
+                return Err(InvalidAction(action));
+            }
+            let operation_id = state
+                .operation
+                .as_ref()
+                .map(|operation| operation.id.clone())
+                .unwrap_or_default();
+            let toplevel = state
+                .operation
+                .as_ref()
+                .and_then(|operation| operation.toplevel.clone())
+                .unwrap_or_default();
+            if let Some(operation) = state.operation.as_mut() {
+                operation.at_boot = true;
+            }
+            state.phase = Phase::Activating;
+            state.awaiting_password = true;
+            Ok(vec![Effect::Activate {
+                operation_id,
+                toplevel,
+                at_boot: true,
+            }])
         }
         Action::Cancel => {
             if state.phase != Phase::Building {
@@ -661,29 +840,33 @@ fn handle_invoke(
         }
         Action::Retry => handle_retry(state, ctx, action),
         Action::RollBack => {
-            let available = match state.phase {
+            match state.phase {
                 // A retry that fails before authorization (or before
                 // activation) lands in authorize or activate, but an
                 // earlier attempt of the same operation may already have
                 // changed the profile; roll_back_available/recorded_id
                 // stay set either way, so both stages are accepted.
                 Phase::Failed => {
-                    matches!(
+                    let available = matches!(
                         state.failure.as_ref().map(|failure| failure.stage),
                         Some(FailureStage::Activate) | Some(FailureStage::Authorize)
                     ) && state
                         .operation
                         .as_ref()
-                        .is_some_and(|operation| operation.roll_back_available)
+                        .is_some_and(|operation| operation.roll_back_available);
+                    if !available {
+                        return Err(InvalidAction(action));
+                    }
                 }
-                Phase::Done => state
-                    .operation
-                    .as_ref()
-                    .is_some_and(|operation| operation.roll_back_available),
-                _ => false,
-            };
-            if !available {
-                return Err(InvalidAction(action));
+                // From the resting phases and Done, the lasting offer (not
+                // the current operation) is what is rolled back.
+                Phase::Idle | Phase::Available | Phase::Blocked | Phase::Done => {
+                    let Some(rollback) = state.rollback.clone() else {
+                        return Err(InvalidAction(action));
+                    };
+                    state.operation = Some(rollback);
+                }
+                _ => return Err(InvalidAction(action)),
             }
             // The helper's rollback.json is keyed by whichever activation
             // attempt actually recorded it (recorded_id), not necessarily
@@ -752,7 +935,7 @@ fn handle_invoke(
             Ok(start_clean(state, ctx, keep, false))
         }
         Action::UpdateClean(keep) => {
-            let valid = state.phase == Phase::Available
+            let valid = (state.phase == Phase::Available && !state.ready)
                 || (state.phase == Phase::Idle && state.target.is_some());
             if !valid {
                 return Err(InvalidAction(action));
@@ -814,6 +997,11 @@ fn handle_retry(
                 .as_ref()
                 .and_then(|operation| operation.toplevel.clone())
                 .unwrap_or_default();
+            // A retry keeps whether this was an at-boot install.
+            let at_boot = state
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.at_boot);
             if let Some(operation) = state.operation.as_mut() {
                 operation.id = new_id.clone();
                 // A new activation attempt invalidates any roll back ID
@@ -826,6 +1014,7 @@ fn handle_retry(
             Ok(vec![Effect::Activate {
                 operation_id: new_id,
                 toplevel,
+                at_boot,
             }])
         }
         FailureStage::RollBack => {
@@ -876,6 +1065,29 @@ fn handle_retry(
 
 // --- Checks ----------------------------------------------------------------
 
+/// Whether a check result still matches the ready build (same revision,
+/// same running toplevel, still a relation that implies a build is on
+/// offer).
+fn ready_build_still_matches(
+    state: &State,
+    report: &flake_updater_contracts::state::CheckReport,
+) -> bool {
+    if !matches!(
+        report.relation,
+        Relation::Behind | Relation::UnknownRevision | Relation::UnknownCommit
+    ) {
+        return false;
+    }
+    let Some(operation) = state.operation.as_ref() else {
+        return false;
+    };
+    let Some(target) = report.target.as_ref() else {
+        return false;
+    };
+    target.revision == operation.target.revision
+        && operation.previous_toplevel.as_deref() == Some(report.running.toplevel.as_str())
+}
+
 fn handle_check_finished(
     state: &mut State,
     ctx: &Context,
@@ -902,54 +1114,81 @@ fn handle_check_finished(
         Ok(report) => {
             state.last_check = Some(ctx.now);
             state.last_check_error = None;
+            let keep_ready = state.ready && ready_build_still_matches(state, &report);
             state.running = Some(report.running);
-            state.relation = report.relation;
-            state.blocker = report.blocker.clone();
             state.searched = report.searched;
             if let Some(identified) = report.identified {
                 push_activation(state, identified);
             }
-            match report.relation {
-                Relation::UpToDate
-                | Relation::Diverged
-                | Relation::UnknownRevision
-                | Relation::UnknownCommit => {
-                    state.target = report.target;
-                    effects.push(Effect::CloseNotification);
-                    if state.popup == Popup::Held {
-                        state.popup = Popup::None;
-                        state.focus = false;
-                        state.notified = false;
-                    }
-                    state.phase = Phase::Idle;
+            if keep_ready {
+                state.relation = report.relation;
+                state.target = report.target;
+                state.blocker = None;
+                state.phase = Phase::Available;
+                let snoozed = state.snoozed_until.is_some_and(|until| ctx.now < until);
+                if !snoozed && state.popup == Popup::None {
+                    maybe_hold(state, &mut effects);
+                } else if state.popup == Popup::Held && state.notified {
+                    let (title, body) = notify_text(state, ctx);
+                    effects.push(Effect::Notify { title, body });
                 }
-                Relation::Behind => {
-                    let skipped = report
-                        .target
-                        .as_ref()
-                        .zip(state.skipped_revision.as_ref())
-                        .is_some_and(|(target, skip)| &target.revision == skip);
-                    if skipped {
-                        state.target = None;
-                        state.phase = Phase::Idle;
-                    } else {
+            } else {
+                let was_ready = state.ready;
+                if was_ready {
+                    state.ready = false;
+                    state.operation = None;
+                }
+                state.relation = report.relation;
+                state.blocker = report.blocker.clone();
+                match report.relation {
+                    Relation::UpToDate
+                    | Relation::Diverged
+                    | Relation::UnknownRevision
+                    | Relation::UnknownCommit => {
                         state.target = report.target;
-                        if let Some(blocker) = report.blocker {
-                            state.phase = Phase::Blocked;
-                            state.blocker = Some(blocker);
-                        } else {
-                            state.phase = Phase::Available;
+                        effects.push(Effect::CloseNotification);
+                        if state.popup == Popup::Held {
+                            state.popup = Popup::None;
+                            state.focus = false;
+                            state.notified = false;
                         }
-                        let snoozed = state.snoozed_until.is_some_and(|until| ctx.now < until);
-                        if !snoozed && state.popup == Popup::None {
-                            maybe_hold(state, &mut effects);
-                        } else if state.popup == Popup::Held && state.notified {
-                            let (title, body) = notify_text(state, ctx);
-                            effects.push(Effect::Notify { title, body });
+                        state.phase = Phase::Idle;
+                    }
+                    Relation::Behind => {
+                        let skipped = report
+                            .target
+                            .as_ref()
+                            .zip(state.skipped_revision.as_ref())
+                            .is_some_and(|(target, skip)| &target.revision == skip);
+                        if skipped {
+                            state.target = None;
+                            state.phase = Phase::Idle;
+                        } else {
+                            state.target = report.target;
+                            if let Some(blocker) = report.blocker {
+                                state.phase = Phase::Blocked;
+                                state.blocker = Some(blocker);
+                            } else {
+                                state.phase = Phase::Available;
+                            }
+                            let snoozed = state.snoozed_until.is_some_and(|until| ctx.now < until);
+                            if !snoozed && state.popup == Popup::None {
+                                maybe_hold(state, &mut effects);
+                            } else if state.popup == Popup::Held && state.notified {
+                                let (title, body) = notify_text(state, ctx);
+                                effects.push(Effect::Notify { title, body });
+                            }
                         }
                     }
+                    Relation::Unchecked => {}
                 }
-                Relation::Unchecked => {}
+                // The central drop in `step()` only fires when the phase
+                // leaves `Available`; a new target (or a changed running
+                // system) that still ends up `Available` needs it removed
+                // here instead.
+                if was_ready && state.phase == Phase::Available {
+                    effects.push(Effect::RemoveOutLink);
+                }
             }
         }
     }
@@ -983,6 +1222,17 @@ fn handle_prepare_finished(
             enter_blocked(state, blocker, &mut effects);
         }
         Err(message) => {
+            // A failed Prepare never got far enough to have a summary; one
+            // is built from the operation's revisions instead.
+            if let Some(operation) = state.operation.as_ref() {
+                let entry = history_entry_for_operation(
+                    operation,
+                    ctx,
+                    HistoryResult::Failed,
+                    Some(message.clone()),
+                );
+                effects.push(Effect::RecordHistory(Box::new(entry)));
+            }
             enter_failed(
                 state,
                 ctx,
@@ -1053,6 +1303,14 @@ fn handle_build_finished(
             state.progress = None;
             if operation_kind(state) == OperationKind::Test {
                 state.tested = None;
+            } else if let Some(operation) = state.operation.as_ref() {
+                let entry = history_entry_for_operation(
+                    operation,
+                    ctx,
+                    HistoryResult::Failed,
+                    Some(message.clone()),
+                );
+                effects.push(Effect::RecordHistory(Box::new(entry)));
             }
             enter_failed(state, ctx, FailureStage::Build, message, log, &mut effects);
         }
@@ -1090,7 +1348,25 @@ fn handle_update_build_finished(
         )
     };
     state.progress = None;
-    if outcome.toplevel == outcome.previous_toplevel {
+    // A toplevel that differs from the one running, or a pending boot
+    // pointing the profile elsewhere, both mean the profile is not already
+    // at this build and activation is still needed.
+    let needs_activation =
+        outcome.toplevel != outcome.previous_toplevel || state.pending_boot.is_some();
+    if !needs_activation {
+        // A rebuild of a different revision than the offer's drops it; the
+        // same revision (e.g. after Close) keeps it.
+        if state
+            .rollback
+            .as_ref()
+            .is_some_and(|rollback| rollback.target.revision != target_revision)
+        {
+            end_rollback_offer(state);
+        }
+        if let Some(operation) = state.operation.as_ref() {
+            let entry = history_entry_for_operation(operation, ctx, HistoryResult::Installed, None);
+            effects.push(Effect::RecordHistory(Box::new(entry)));
+        }
         push_activation(
             state,
             ActivationRecord {
@@ -1102,12 +1378,18 @@ fn handle_update_build_finished(
         enter_done(state, ctx, effects);
         effects.push(Effect::RemoveOutLink);
         effects.push(Effect::RestartDaemon);
+    } else if operation_kind(state) == OperationKind::Update && ctx.review {
+        state.ready = true;
+        state.phase = Phase::Available;
+        state.snoozed_until = None;
+        maybe_hold(state, effects);
     } else {
         state.phase = Phase::Activating;
         state.awaiting_password = ctx.kind == TargetKind::Nixos;
         effects.push(Effect::Activate {
             operation_id,
             toplevel: outcome.toplevel,
+            at_boot: false,
         });
     }
 }
@@ -1216,7 +1498,7 @@ fn handle_activation_refused(
 fn handle_activation_reported(
     state: &mut State,
     ctx: &Context,
-    report: Option<flake_updater_contracts::activation::ActivationReport>,
+    report: Option<ActivationReport>,
     current_toplevel: String,
     restart_required: bool,
 ) -> Vec<Effect> {
@@ -1233,7 +1515,7 @@ fn handle_activation_reported(
             );
         }
         Phase::RollingBack => {
-            handle_rolling_back_report(state, ctx, report, &mut effects);
+            handle_rolling_back_report(state, ctx, report, restart_required, &mut effects);
         }
         Phase::Cleaning => {
             handle_cleaning_report(state, ctx, report, &mut effects);
@@ -1246,9 +1528,7 @@ fn handle_activation_reported(
 fn finish_activation(
     state: &mut State,
     ctx: &Context,
-    report_operation_id: &str,
-    profile_changed: bool,
-    failed_units: Vec<String>,
+    report: &ActivationReport,
     restart_required: bool,
     effects: &mut Vec<Effect>,
 ) {
@@ -1257,9 +1537,9 @@ fn finish_activation(
         let Some(operation) = state.operation.as_mut() else {
             return;
         };
-        record_profile_change(operation, report_operation_id, profile_changed);
+        record_profile_change(operation, &report.operation_id, report.profile_changed);
         if let Some(summary) = operation.summary.as_mut() {
-            summary.failed_units = failed_units;
+            summary.failed_units = report.failed_units.clone();
             summary.cleanup = last_cleanup;
         }
         (
@@ -1273,6 +1553,20 @@ fn finish_activation(
     // snoozed.
     if operation_kind(state) == OperationKind::Update {
         state.snoozed_until = None;
+    }
+    // A report that changed the profile leaves a lasting roll back offer,
+    // including a failed activation handled elsewhere.
+    if report.profile_changed {
+        set_rollback_offer(state);
+    }
+    let history_result = if report.outcome == Some(ActivationOutcome::NextBoot) {
+        HistoryResult::NextBoot
+    } else {
+        HistoryResult::Installed
+    };
+    if let Some(operation) = state.operation.as_ref() {
+        let entry = history_entry_for_operation(operation, ctx, history_result, None);
+        effects.push(Effect::RecordHistory(Box::new(entry)));
     }
     push_activation(
         state,
@@ -1290,7 +1584,7 @@ fn finish_activation(
 fn handle_activating_report(
     state: &mut State,
     ctx: &Context,
-    report: Option<flake_updater_contracts::activation::ActivationReport>,
+    report: Option<ActivationReport>,
     current_toplevel: String,
     restart_required: bool,
     effects: &mut Vec<Effect>,
@@ -1302,15 +1596,10 @@ fn handle_activating_report(
                 Some(ActivationOutcome::Switched) | Some(ActivationOutcome::SwitchedWithFailures)
             ) =>
         {
-            finish_activation(
-                state,
-                ctx,
-                &report.operation_id,
-                report.profile_changed,
-                report.failed_units,
-                restart_required,
-                effects,
-            );
+            // Activating now, rather than at the next boot, means the
+            // profile no longer points at an earlier pending boot.
+            state.pending_boot = None;
+            finish_activation(state, ctx, &report, restart_required, effects);
         }
         Some(report) if report.outcome == Some(ActivationOutcome::NextBoot) => {
             let revision = state
@@ -1322,25 +1611,32 @@ fn handle_activating_report(
                 boot_id: ctx.boot_id.clone(),
                 revision,
             });
-            finish_activation(
-                state,
-                ctx,
-                &report.operation_id,
-                report.profile_changed,
-                report.failed_units,
-                true,
-                effects,
-            );
+            finish_activation(state, ctx, &report, true, effects);
         }
         Some(report) if report.outcome == Some(ActivationOutcome::Failed) => {
             if let Some(operation) = state.operation.as_mut() {
                 record_profile_change(operation, &report.operation_id, report.profile_changed);
             }
+            // A failed activation that still changed the profile leaves
+            // the roll back offer too.
+            if report.profile_changed {
+                set_rollback_offer(state);
+            }
+            let message = report.message.clone().unwrap_or_default();
+            if let Some(operation) = state.operation.as_ref() {
+                let entry = history_entry_for_operation(
+                    operation,
+                    ctx,
+                    HistoryResult::Failed,
+                    Some(message.clone()),
+                );
+                effects.push(Effect::RecordHistory(Box::new(entry)));
+            }
             enter_failed(
                 state,
                 ctx,
                 FailureStage::Activate,
-                report.message.unwrap_or_default(),
+                message,
                 report.log,
                 effects,
             );
@@ -1353,14 +1649,37 @@ fn handle_activating_report(
                 .and_then(|operation| operation.toplevel.as_deref())
                 == Some(current_toplevel.as_str());
             if matches_current {
+                // Nothing was activated, but it was already there.
+                state.pending_boot = None;
                 state.restart_required = restart_required;
+                // Record the change against this operation's own id.
+                if let Some(operation) = state.operation.as_mut() {
+                    operation.recorded_id = Some(operation.id.clone());
+                    operation.roll_back_available = true;
+                }
+                set_rollback_offer(state);
+                if let Some(operation) = state.operation.as_ref() {
+                    let entry =
+                        history_entry_for_operation(operation, ctx, HistoryResult::Installed, None);
+                    effects.push(Effect::RecordHistory(Box::new(entry)));
+                }
                 enter_done(state, ctx, effects);
             } else {
+                let message = "The activation report is missing.".to_string();
+                if let Some(operation) = state.operation.as_ref() {
+                    let entry = history_entry_for_operation(
+                        operation,
+                        ctx,
+                        HistoryResult::Failed,
+                        Some(message.clone()),
+                    );
+                    effects.push(Effect::RecordHistory(Box::new(entry)));
+                }
                 enter_failed(
                     state,
                     ctx,
                     FailureStage::Activate,
-                    "The activation report is missing.".to_string(),
+                    message,
                     Vec::new(),
                     effects,
                 );
@@ -1372,7 +1691,8 @@ fn handle_activating_report(
 fn handle_rolling_back_report(
     state: &mut State,
     ctx: &Context,
-    report: Option<flake_updater_contracts::activation::ActivationReport>,
+    report: Option<ActivationReport>,
+    restart_required: bool,
     effects: &mut Vec<Effect>,
 ) {
     match report {
@@ -1384,41 +1704,88 @@ fn handle_rolling_back_report(
                     | Some(ActivationOutcome::NextBoot)
             ) =>
         {
-            let target_revision = {
+            let next_boot = report.outcome == Some(ActivationOutcome::NextBoot);
+            let (undone_revision, old_revision) = {
                 let Some(operation) = state.operation.as_mut() else {
                     return;
                 };
                 operation.rolled_back = true;
                 operation.roll_back_available = false;
-                operation.target.revision.clone()
+                (
+                    operation.target.revision.clone(),
+                    operation.old_revision.clone().unwrap_or_default(),
+                )
             };
             // A local tree is not a commit to skip; only an update's
             // revision is.
             if operation_kind(state) == OperationKind::Update {
-                state.skipped_revision = Some(target_revision);
+                state.skipped_revision = Some(undone_revision);
             }
-            state.pending_boot = None;
-            state.restart_required = false;
+            // The profile now points at the system from before the
+            // rolled-back operation (old_revision), not the one it just
+            // undid; a running check must compare against that once it
+            // takes effect. An empty revision (unknown) is turned into no
+            // assumption by `check_effect`.
+            if next_boot {
+                state.pending_boot = Some(PendingBoot {
+                    boot_id: ctx.boot_id.clone(),
+                    revision: old_revision,
+                });
+            } else {
+                state.pending_boot = None;
+            }
+            state.restart_required = next_boot || restart_required;
+            // A roll back that ran, successfully, ends the offer.
+            state.rollback = None;
+            let history_result = if next_boot {
+                HistoryResult::NextBoot
+            } else {
+                HistoryResult::Installed
+            };
+            if let Some(operation) = state.operation.as_ref() {
+                let entry = history_entry_for_roll_back(operation, ctx, history_result, None);
+                effects.push(Effect::RecordHistory(Box::new(entry)));
+            }
             enter_done(state, ctx, effects);
             effects.push(Effect::RestartDaemon);
         }
         Some(report) if report.outcome == Some(ActivationOutcome::Failed) => {
+            let message = report.message.clone().unwrap_or_default();
+            if let Some(operation) = state.operation.as_ref() {
+                let entry = history_entry_for_roll_back(
+                    operation,
+                    ctx,
+                    HistoryResult::Failed,
+                    Some(message.clone()),
+                );
+                effects.push(Effect::RecordHistory(Box::new(entry)));
+            }
             enter_failed(
                 state,
                 ctx,
                 FailureStage::RollBack,
-                report.message.unwrap_or_default(),
+                message,
                 report.log,
                 effects,
             );
         }
         Some(_) => {}
         None => {
+            let message = "The roll back report is missing.".to_string();
+            if let Some(operation) = state.operation.as_ref() {
+                let entry = history_entry_for_roll_back(
+                    operation,
+                    ctx,
+                    HistoryResult::Failed,
+                    Some(message.clone()),
+                );
+                effects.push(Effect::RecordHistory(Box::new(entry)));
+            }
             enter_failed(
                 state,
                 ctx,
                 FailureStage::RollBack,
-                "The roll back report is missing.".to_string(),
+                message,
                 Vec::new(),
                 effects,
             );
@@ -1603,4 +1970,48 @@ fn handle_notification_clicked(state: &mut State) -> Vec<Effect> {
 fn handle_local_inspected(state: &mut State, changes: Option<LocalChanges>) -> Vec<Effect> {
     state.local = changes;
     Vec::new()
+}
+
+// --- Roll back offer and history --------------------------------------
+
+/// A path other than the offer's toplevel ends it; `None` or a match keeps
+/// it; ignored while an activation or roll back is in flight.
+fn handle_profile_read(state: &mut State, path: Option<String>) -> Vec<Effect> {
+    if matches!(state.phase, Phase::Activating | Phase::RollingBack) {
+        return Vec::new();
+    }
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let ends = state
+        .rollback
+        .as_ref()
+        .is_some_and(|rollback| rollback.toplevel.as_deref() != Some(path.as_str()));
+    if ends {
+        end_rollback_offer(state);
+    }
+    Vec::new()
+}
+
+/// The helper refused a roll back because the profile was changed another
+/// way. Records no history.
+fn handle_roll_back_unavailable(state: &mut State, ctx: &Context, message: String) -> Vec<Effect> {
+    if state.phase != Phase::RollingBack {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    state.awaiting_password = false;
+    state.rollback = None;
+    if let Some(operation) = state.operation.as_mut() {
+        operation.roll_back_available = false;
+    }
+    enter_failed(
+        state,
+        ctx,
+        FailureStage::RollBack,
+        message,
+        Vec::new(),
+        &mut effects,
+    );
+    effects
 }
