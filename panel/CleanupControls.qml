@@ -77,7 +77,7 @@ Item {
                 height: 18
                 radius: 3
                 border.width: 1
-                border.color: checkArea.activeFocus ? theme.focusOutline : theme.border
+                border.color: checkArea.activeFocus ? theme.focusOutline : theme.inputBorder
                 color: root.checked ? theme.accentPrimary : "transparent"
                 activeFocusOnTab: true
 
@@ -125,8 +125,9 @@ Item {
             Row {
                 spacing: theme.spacingSmall
 
-                ActionButton {
-                    label: "\u2212"
+                IconButton {
+                    name: "Keep fewer generations"
+                    icon: "minus"
                     enabled: root.stepIndex() > 0
                     onActivated: root.step(-1)
                 }
@@ -139,8 +140,9 @@ Item {
                     font.pixelSize: theme.fontSizeNormal
                 }
 
-                ActionButton {
-                    label: "+"
+                IconButton {
+                    name: "Keep more generations"
+                    icon: "plus"
                     enabled: root.stepIndex() < root.choices.length - 1
                     onActivated: root.step(1)
                 }

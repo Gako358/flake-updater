@@ -10,8 +10,26 @@ Item {
 
     Theme { id: theme }
 
+    readonly property bool isPrimary: root.styleName === "primary"
+    readonly property bool isDestructive: root.styleName === "destructive"
+    readonly property bool isQuiet: root.styleName === "quiet"
+
+    readonly property color baseColor: isPrimary ? theme.accentPrimary
+        : isDestructive ? theme.accentDestructive
+        : isQuiet ? "transparent"
+        : theme.accentNormal
+    readonly property color hoverColor: isPrimary ? theme.accentHover
+        : isDestructive ? theme.destructiveHover
+        : theme.controlHover
+    readonly property color pressedColor: isPrimary ? theme.accentPressed
+        : isDestructive ? theme.destructiveHover
+        : theme.controlPressed
+    readonly property color labelColor: (isPrimary || isDestructive) ? "#ffffff"
+        : isQuiet ? theme.textSecondary
+        : theme.textPrimary
+
     implicitWidth: Math.max(72, labelText.implicitWidth + 2 * theme.spacingMedium)
-    implicitHeight: 32
+    implicitHeight: 36
     opacity: enabled ? 1 : 0.5
     activeFocusOnTab: enabled
 
@@ -21,9 +39,16 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: theme.radius
-        color: root.styleName === "primary" ? theme.accentPrimary
-             : root.styleName === "destructive" ? theme.accentDestructive
-             : theme.accentNormal
+        color: mouseArea.pressed ? root.pressedColor
+             : mouseArea.containsMouse ? root.hoverColor
+             : root.baseColor
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        anchors.margins: -2
+        radius: theme.radius + 2
+        color: "transparent"
         border.width: root.activeFocus ? 2 : 0
         border.color: theme.focusOutline
     }
@@ -33,12 +58,14 @@ Item {
         anchors.centerIn: parent
         text: root.label
         textFormat: Text.PlainText
-        color: theme.textPrimary
+        color: root.labelColor
         font.pixelSize: theme.fontSizeNormal
     }
 
     MouseArea {
+        id: mouseArea
         anchors.fill: parent
+        hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         onClicked: root.activated()
     }

@@ -43,8 +43,8 @@ PanelWindow {
     Rectangle {
         id: card
         anchors.centerIn: parent
-        width: 320
-        radius: theme.radius
+        width: 360
+        radius: theme.radiusCard
         color: theme.cardBackground
         border.width: 1
         border.color: theme.border
@@ -91,7 +91,7 @@ PanelWindow {
                 radius: theme.radius
                 color: theme.background
                 border.width: 1
-                border.color: passwordField.activeFocus ? theme.focusOutline : theme.border
+                border.color: passwordField.activeFocus ? theme.focusOutline : theme.inputBorder
 
                 TextInput {
                     id: passwordField
