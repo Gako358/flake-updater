@@ -30,6 +30,7 @@ let
         interval_minutes = cfg.settings.intervalMinutes;
         ui = cfg.settings.ui;
         keep_generations = cfg.settings.keepGenerations;
+        review_updates = cfg.settings.reviewUpdates;
       }
     )
   );
@@ -114,6 +115,12 @@ in
         type = lib.types.ints.between 2 99;
         default = 3;
         description = "The default number of generations to keep on a clean-up.";
+      };
+
+      reviewUpdates = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether a finished update stops at \"Ready to install\" instead of installing right away, so you can review it first. On by default.";
       };
 
       ui = lib.mkOption {

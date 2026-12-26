@@ -54,6 +54,7 @@ let
         interval_minutes = 240;
         ui = "auto";
         keep_generations = 3;
+        review_updates = true;
       }
     )
     && expect "enable-only: no revision" (enableOnlyCfg.system.configurationRevision == null);
@@ -80,6 +81,7 @@ let
         interval_minutes = 240;
         ui = "auto";
         keep_generations = 3;
+        review_updates = true;
       }
     );
 
@@ -169,6 +171,7 @@ let
               flakeDir = "nixos";
               intervalMinutes = 60;
               keepGenerations = 5;
+              reviewUpdates = false;
               ui = "gtk";
             };
           };
@@ -195,6 +198,7 @@ let
         interval_minutes = 60;
         ui = "gtk";
         keep_generations = 5;
+        review_updates = false;
       }
     );
 
@@ -253,6 +257,7 @@ let
         interval_minutes = 240;
         ui = "auto";
         keep_generations = 3;
+        review_updates = true;
       }
     )
     && expect "home enable-only: no revision" (homeEnableCfg.services.flake-updater.revision == null);
@@ -291,6 +296,7 @@ let
       interval_minutes = 240;
       ui = "auto";
       keep_generations = 3;
+      review_updates = true;
     }
   );
 
