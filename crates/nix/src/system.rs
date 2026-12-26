@@ -136,19 +136,25 @@ fn home_rollback_toplevel(path: &Path) -> Option<String> {
     value.get("toplevel")?.as_str().map(str::to_string)
 }
 
-/// The resolved `kernel`, `initrd` or `kernel-modules` differs between the
-/// booted and current system. A missing booted system gives `false`.
-pub fn restart_required(paths: &SystemPaths) -> bool {
+pub fn needs_restart(paths: &SystemPaths, toplevel: &Path) -> bool {
     if !paths.booted_system.exists() {
         return false;
     }
     ["kernel", "initrd", "kernel-modules"]
         .into_iter()
         .any(|component| {
-            let current = canonical_string(&paths.current_system.join(component)).ok();
+            let target = canonical_string(&toplevel.join(component)).ok();
             let booted = canonical_string(&paths.booted_system.join(component)).ok();
-            current != booted
+            target != booted
         })
+}
+
+pub fn restart_required(paths: &SystemPaths) -> bool {
+    needs_restart(paths, &paths.current_system)
+}
+
+pub fn profile_toplevel(paths: &SystemPaths, kind: TargetKind) -> Option<String> {
+    canonical_string(&profile_path(paths, kind)).ok()
 }
 
 /// Mtime of the profile's generation link itself, not of what it points to.
