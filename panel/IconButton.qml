@@ -1,0 +1,55 @@
+import QtQuick
+
+Item {
+    id: root
+
+    property string name: ""
+    property string icon: ""
+
+    signal activated()
+
+    Theme { id: theme }
+
+    implicitWidth: 32
+    implicitHeight: 32
+    opacity: enabled ? 1 : 0.5
+    activeFocusOnTab: enabled
+
+    Accessible.role: Accessible.Button
+    Accessible.name: root.name
+
+    Rectangle {
+        anchors.fill: parent
+        radius: theme.radius
+        color: mouseArea.pressed ? theme.controlPressed
+             : mouseArea.containsMouse ? theme.controlHover
+             : "transparent"
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        anchors.margins: -2
+        radius: theme.radius + 2
+        color: "transparent"
+        border.width: root.activeFocus ? 2 : 0
+        border.color: theme.focusOutline
+    }
+
+    Icon {
+        anchors.centerIn: parent
+        name: root.icon
+        color: theme.textPrimary
+        size: 20
+    }
+
+    MouseArea {
+        id: mouseArea
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.activated()
+    }
+
+    Keys.onReturnPressed: root.activated()
+    Keys.onSpacePressed: root.activated()
+}
