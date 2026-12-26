@@ -1,6 +1,10 @@
+mod badge;
 mod client;
+mod history;
 mod model;
 mod setup;
+mod style;
+mod summary;
 mod window;
 
 use adw::prelude::*;
@@ -11,7 +15,7 @@ use std::cell::RefCell;
 fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
 
-    // D4: the daemon opens this app by D-Bus activation, which re-fires `activate`
+    // The daemon opens this app by D-Bus activation, which re-fires `activate`
     // on the already-running primary instance, so the window and client are built once.
     let instance: RefCell<Option<window::Ui>> = RefCell::new(None);
     app.connect_activate(move |app| {
@@ -19,6 +23,7 @@ fn main() -> glib::ExitCode {
             ui.present();
             return;
         }
+        style::install();
         let ui = window::Ui::build(app);
         ui.present();
         glib::MainContext::default().spawn_local(ui.clone().start());
