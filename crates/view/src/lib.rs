@@ -2,6 +2,8 @@ mod text;
 
 pub use text::NO_AGENT_REFUSAL;
 
+use flake_updater_contracts::conditions::Conditions;
+use flake_updater_contracts::config::TargetKind;
 use flake_updater_contracts::state::{OperationKind, SetupState, State, StatusInfo};
 use flake_updater_contracts::status::{
     Action, Button, ButtonStyle, Cleanup, CleanupChoice, FailureStage, Phase, Relation,
@@ -17,7 +19,11 @@ pub fn status(state: &State, info: &StatusInfo) -> Status {
             (view, Some(setup))
         }
         Phase::Idle => (idle_view(state, info), None),
-        Phase::Available => (available_view(state, &cleanup), None),
+        Phase::Available if state.ready => (ready_view(state, info), None),
+        Phase::Available => (available_view(state, info, &cleanup), None),
+        // `State.phase` never actually becomes `Ready` (only `Status.phase`
+        // does, computed below); kept here only so the match is exhaustive.
+        Phase::Ready => (available_view(state, info, &cleanup), None),
         Phase::Blocked => (blocked_view(state), None),
         Phase::Cleaning => (cleaning_view(state), None),
         Phase::Preparing => (updating_view(state, false), None),
@@ -27,14 +33,22 @@ pub fn status(state: &State, info: &StatusInfo) -> Status {
         Phase::Done => (done_view(state), None),
         Phase::Failed => (failed_view(state), None),
     };
-    if state.checking && matches!(state.phase, Phase::Idle | Phase::Available | Phase::Blocked) {
+    if !state.ready
+        && state.checking
+        && matches!(state.phase, Phase::Idle | Phase::Available | Phase::Blocked)
+    {
         view.title = "Checking for updates".to_string();
     }
+    let phase = if state.ready {
+        Phase::Ready
+    } else {
+        state.phase
+    };
 
     Status {
         schema: STATUS_SCHEMA,
         version: info.version.clone(),
-        phase: state.phase,
+        phase,
         popup: state.popup,
         view,
         relation: state.relation,
@@ -89,6 +103,32 @@ fn later_buttons() -> Vec<Button> {
         button(Action::Later4h, "4 hours", ButtonStyle::Normal),
         button(Action::LaterTomorrow, "Tomorrow", ButtonStyle::Normal),
     ]
+}
+
+/// Battery first, then metered. Metered is left out next to the review's
+/// own ready view, which has nothing left to download.
+fn condition_warnings(conditions: &Conditions, include_metered: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if conditions.on_battery {
+        warnings.push(text::battery_detail(conditions.battery_percent));
+    }
+    if include_metered && conditions.metered {
+        warnings.push(text::METERED_DETAIL.to_string());
+    }
+    warnings
+}
+
+fn prepend_warnings(details: &mut Vec<String>, info: &StatusInfo, include_metered: bool) {
+    let warnings = condition_warnings(&info.conditions, include_metered);
+    if !warnings.is_empty() {
+        details.splice(0..0, warnings);
+    }
+}
+
+fn append_roll_back(buttons: &mut Vec<Button>, state: &State) {
+    if state.rollback.is_some() {
+        buttons.push(button(Action::RollBack, "Roll back", ButtonStyle::Normal));
+    }
 }
 
 fn append_local_changes(view: &mut View, state: &State) {
@@ -153,7 +193,7 @@ fn idle_view(state: &State, info: &StatusInfo) -> View {
         View {
             title: "Update detection is not ready yet".to_string(),
             message: text::UNKNOWN_REVISION_MESSAGE.to_string(),
-            details: vec![],
+            details: condition_warnings(&info.conditions, true),
             progress: None,
             buttons,
         }
@@ -164,6 +204,7 @@ fn idle_view(state: &State, info: &StatusInfo) -> View {
     if let Some(result) = &state.last_cleanup {
         view.details.push(text::last_cleanup_detail(result));
     }
+    append_roll_back(&mut view.buttons, state);
     append_local_changes(&mut view, state);
     view
 }
@@ -195,16 +236,18 @@ fn idle_checked_view(state: &State, info: &StatusInfo) -> View {
 
     match state.relation {
         Relation::Behind => {
+            let mut details = vec![follows_detail(state)];
             if state.target.is_some() {
                 buttons.insert(
                     0,
                     button(Action::Update, "Update now", ButtonStyle::Primary),
                 );
+                prepend_warnings(&mut details, info, true);
             }
             View {
                 title: "System update available".to_string(),
                 message: last_check_detail.unwrap_or_default(),
-                details: vec![follows_detail(state)],
+                details,
                 progress: None,
                 buttons,
             }
@@ -253,11 +296,12 @@ fn blocked_view(state: &State) -> View {
         progress: None,
         buttons,
     };
+    append_roll_back(&mut view.buttons, state);
     append_local_changes(&mut view, state);
     view
 }
 
-fn available_view(state: &State, cleanup: &Option<Cleanup>) -> View {
+fn available_view(state: &State, info: &StatusInfo, cleanup: &Option<Cleanup>) -> View {
     let branch = state
         .selection
         .as_ref()
@@ -287,11 +331,44 @@ fn available_view(state: &State, cleanup: &Option<Cleanup>) -> View {
     if let Some(cleanup) = cleanup {
         details.push(text::generations_detail(cleanup.total));
     }
+    prepend_warnings(&mut details, info, true);
     let mut buttons = vec![button(Action::Update, "Update now", ButtonStyle::Primary)];
     buttons.extend(later_buttons());
     let mut view = View {
         title: "System update available".to_string(),
         message,
+        details,
+        progress: None,
+        buttons,
+    };
+    append_roll_back(&mut view.buttons, state);
+    append_local_changes(&mut view, state);
+    view
+}
+
+fn ready_view(state: &State, info: &StatusInfo) -> View {
+    let mut details = condition_warnings(&info.conditions, false);
+    if info.kind == TargetKind::Nixos {
+        let restart_text = if info.restart_after_install {
+            "A restart is needed to finish this update."
+        } else {
+            "No restart is needed."
+        };
+        details.push(restart_text.to_string());
+    }
+    let mut buttons = vec![button(Action::Install, "Install now", ButtonStyle::Primary)];
+    if info.kind == TargetKind::Nixos {
+        buttons.push(button(
+            Action::InstallAtBoot,
+            "Install at next boot",
+            ButtonStyle::Normal,
+        ));
+    }
+    buttons.extend(later_buttons());
+    append_roll_back(&mut buttons, state);
+    let mut view = View {
+        title: "Ready to install".to_string(),
+        message: "The update is built. Nothing is installed yet.".to_string(),
         details,
         progress: None,
         buttons,
@@ -393,6 +470,18 @@ fn done_view(state: &State) -> View {
     let is_switch = operation_kind(state) == OperationKind::Switch;
 
     if rolled_back {
+        if state.restart_required {
+            return View {
+                title: "Restart to finish the roll back".to_string(),
+                message: "The previous system is used after a restart.".to_string(),
+                details: vec![],
+                progress: None,
+                buttons: vec![
+                    button(Action::Restart, "Restart now", ButtonStyle::Primary),
+                    button(Action::Close, "Later", ButtonStyle::Normal),
+                ],
+            };
+        }
         let message = if is_switch {
             "Your local changes are no longer installed.".to_string()
         } else {
@@ -442,15 +531,17 @@ fn done_view(state: &State) -> View {
         } else {
             "Restart to finish the update"
         };
+        let mut buttons = vec![
+            button(Action::Restart, "Restart now", ButtonStyle::Primary),
+            button(Action::Close, "Later", ButtonStyle::Normal),
+        ];
+        append_roll_back(&mut buttons, state);
         return View {
             title: title.to_string(),
             message,
             details: vec![],
             progress: None,
-            buttons: vec![
-                button(Action::Restart, "Restart now", ButtonStyle::Primary),
-                button(Action::Close, "Later", ButtonStyle::Normal),
-            ],
+            buttons,
         };
     }
 
@@ -471,9 +562,7 @@ fn done_view(state: &State) -> View {
         "Everything is up to date.".to_string()
     };
     let mut buttons = vec![button(Action::Close, "Close", ButtonStyle::Primary)];
-    if failed_units > 0 {
-        buttons.push(button(Action::RollBack, "Roll back", ButtonStyle::Normal));
-    }
+    append_roll_back(&mut buttons, state);
     let title = if is_switch {
         "Changes installed"
     } else {
@@ -489,7 +578,7 @@ fn done_view(state: &State) -> View {
 }
 
 fn failed_view(state: &State) -> View {
-    let title = match operation_kind(state) {
+    let default_title = match operation_kind(state) {
         OperationKind::Test => "Test failed",
         OperationKind::Switch => "Switch failed",
         OperationKind::Update => "Update failed",
@@ -497,7 +586,7 @@ fn failed_view(state: &State) -> View {
 
     let Some(failure) = state.failure.as_ref() else {
         return View {
-            title: title.to_string(),
+            title: default_title.to_string(),
             message: String::new(),
             details: vec![],
             progress: None,
@@ -568,7 +657,15 @@ fn failed_view(state: &State) -> View {
     } else {
         failure.message.clone()
     };
-    let mut buttons = vec![button(Action::Retry, "Retry", ButtonStyle::Primary)];
+    let title = if failure.stage == FailureStage::RollBack {
+        "Roll back failed"
+    } else {
+        default_title
+    };
+    let mut buttons = Vec::new();
+    if failure.stage != FailureStage::RollBack || roll_back_available {
+        buttons.push(button(Action::Retry, "Retry", ButtonStyle::Primary));
+    }
     let roll_back_offered = roll_back_available
         && matches!(
             failure.stage,
@@ -749,7 +846,7 @@ fn preset_view(state: &State) -> View {
 }
 
 fn build_cleanup(state: &State, info: &StatusInfo) -> Option<Cleanup> {
-    if state.phase != Phase::Available {
+    if state.phase != Phase::Available || state.ready {
         return None;
     }
     let generations = state.generations.as_ref()?;

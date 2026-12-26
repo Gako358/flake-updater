@@ -86,6 +86,22 @@ fn setup_with_a_path_and_no_daemon_is_exit_3() {
 }
 
 #[test]
+fn install_without_a_daemon_is_exit_3() {
+    let status = without_a_session_bus(binary().arg("install"))
+        .status()
+        .expect("failed to run the binary");
+    assert_eq!(status.code(), Some(3));
+}
+
+#[test]
+fn history_without_a_daemon_is_exit_3() {
+    let status = without_a_session_bus(binary().arg("history"))
+        .status()
+        .expect("failed to run the binary");
+    assert_eq!(status.code(), Some(3));
+}
+
+#[test]
 fn internal_home_rejects_a_malformed_operation_id() {
     let status = binary()
         .args(["internal-home", "activate", "not-hex", "42"])

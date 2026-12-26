@@ -79,14 +79,13 @@ pub fn load(path: &Path) -> State {
     }
 }
 
-/// Writes `state` to `path` by temp file, fsync and rename, so a reader
-/// never observes a partial write.
-pub fn save(path: &Path, state: &State) -> io::Result<()> {
+/// Writes `data` to `path` by temp file, fsync and rename, so a reader
+/// never observes a partial write. Shared with `history::record`.
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec(state)?;
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(&data)?;
+        file.write_all(data)?;
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
@@ -96,6 +95,13 @@ pub fn save(path: &Path, state: &State) -> io::Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Writes `state` to `path` by temp file, fsync and rename, so a reader
+/// never observes a partial write.
+pub fn save(path: &Path, state: &State) -> io::Result<()> {
+    let data = serde_json::to_vec(state)?;
+    atomic_write(path, &data)
 }
 
 #[cfg(test)]

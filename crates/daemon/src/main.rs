@@ -1,4 +1,5 @@
 mod cli;
+mod history;
 mod runner;
 mod service;
 mod store;
@@ -14,7 +15,9 @@ use tokio::sync::{Mutex, mpsc};
 use cli::{Cli, Command, InternalHomeCommand};
 use flake_updater_activation::{Activator, HomeCommand};
 use flake_updater_contracts::activation::valid_operation_id;
+use flake_updater_contracts::conditions::Conditions;
 use flake_updater_contracts::config::{Config, Selection, TargetKind};
+use flake_updater_contracts::history::HistoryEntry;
 use flake_updater_contracts::names::DAEMON_NAME;
 use flake_updater_contracts::state::{Context, Effect, Event};
 use flake_updater_contracts::status::{Action, Phase, Popup, Status};
@@ -67,8 +70,19 @@ async fn run_client(command: Command) -> ExitCode {
             configuration,
             path,
         } => cmd_setup(&proxy, configuration, path).await,
+        Command::Install { at_boot } => cmd_install(&proxy, at_boot).await,
+        Command::History { json } => cmd_history(&proxy, json).await,
         Command::Daemon | Command::InternalHome { .. } => unreachable!(),
     }
+}
+
+async fn cmd_install(proxy: &service::FlakeUpdater1Proxy<'_>, at_boot: bool) -> ExitCode {
+    let action = if at_boot {
+        Action::InstallAtBoot
+    } else {
+        Action::Install
+    };
+    send_action(proxy, &action.to_string()).await
 }
 
 async fn connect_daemon() -> Result<zbus::Connection, ExitCode> {
@@ -180,12 +194,12 @@ async fn cmd_status(proxy: &service::FlakeUpdater1Proxy<'_>, json: bool) -> Exit
 }
 
 fn print_status_text(status: &Status) {
-    println!("{}", status.view.title);
+    print_sanitized_lines(&status.view.title);
     if !status.view.message.is_empty() {
-        println!("{}", status.view.message);
+        print_sanitized_lines(&status.view.message);
     }
     for detail in &status.view.details {
-        println!("{detail}");
+        print_sanitized_lines(detail);
     }
     println!("Generations: {}", status.generations_total.unwrap_or(0));
     if let Some(cleanup) = &status.last_cleanup {
@@ -193,6 +207,68 @@ fn print_status_text(status: &Status) {
             Some(freed) => println!("Last clean-up: removed {}, freed {freed}.", cleanup.removed),
             None => println!("Last clean-up: removed {}.", cleanup.removed),
         }
+    }
+}
+
+/// Removes every C0, DEL and C1 control character from `text`, so a commit
+/// subject, package or unit name or error message cannot carry a terminal
+/// escape sequence. Splits at line breaks first, so a multi-line error
+/// still becomes one printed line per line of text, instead of one line
+/// with the break silently swallowed by the same filter.
+fn sanitized_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split('\n')
+        .map(|line| line.chars().filter(|c| !c.is_control()).collect())
+}
+
+fn print_sanitized_lines(text: &str) {
+    for line in sanitized_lines(text) {
+        println!("{line}");
+    }
+}
+
+async fn cmd_history(proxy: &service::FlakeUpdater1Proxy<'_>, json: bool) -> ExitCode {
+    let text = match tokio::time::timeout(DBUS_TIMEOUT, proxy.get_history()).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => return map_zbus_error(&error),
+        Err(_) => return ExitCode::from(3),
+    };
+    if json {
+        println!("{text}");
+        return ExitCode::SUCCESS;
+    }
+    match serde_json::from_str::<Vec<HistoryEntry>>(&text) {
+        Ok(entries) => print_history_text(&entries),
+        Err(_) => println!("{text}"),
+    }
+    ExitCode::SUCCESS
+}
+
+/// Newest first, each entry's header followed by `lines()` indented by two
+/// spaces. A pure helper so the ordering and indentation are unit-testable
+/// without a daemon.
+fn history_lines(entries: &[HistoryEntry]) -> Vec<String> {
+    if entries.is_empty() {
+        return vec!["No updates have been installed yet.".to_string()];
+    }
+    let mut lines = Vec::new();
+    for entry in entries.iter().rev() {
+        let header = format!(
+            "{}  {}  {}",
+            flake_updater_desktop::local_time(entry.time),
+            entry.title(),
+            entry.revisions()
+        );
+        lines.extend(sanitized_lines(&header));
+        for detail in entry.lines() {
+            lines.extend(sanitized_lines(&detail).map(|line| format!("  {line}")));
+        }
+    }
+    lines
+}
+
+fn print_history_text(entries: &[HistoryEntry]) {
+    for line in history_lines(entries) {
+        println!("{line}");
     }
 }
 
@@ -316,6 +392,8 @@ fn expected_configuration_name(config: &Config) -> String {
 fn status_info(
     config: &Config,
     state: &flake_updater_contracts::state::State,
+    paths: &SystemPaths,
+    conditions: Conditions,
 ) -> flake_updater_contracts::state::StatusInfo {
     flake_updater_contracts::state::StatusInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -324,7 +402,29 @@ fn status_info(
         name: expected_configuration_name(config),
         keep_generations: config.keep_generations,
         last_check_text: state.last_check.map(flake_updater_desktop::local_time),
+        conditions,
+        restart_after_install: restart_after_install(config, state, paths),
     }
+}
+
+/// Only NixOS can need a restart; Home Manager never does. `operation`'s
+/// `toplevel` is the build a `ready` status would offer to install.
+fn restart_after_install(
+    config: &Config,
+    state: &flake_updater_contracts::state::State,
+    paths: &SystemPaths,
+) -> bool {
+    if config.kind != TargetKind::Nixos {
+        return false;
+    }
+    let Some(toplevel) = state
+        .operation
+        .as_ref()
+        .and_then(|operation| operation.toplevel.as_deref())
+    else {
+        return false;
+    };
+    flake_updater_nix::needs_restart(paths, Path::new(toplevel))
 }
 
 fn unix_now() -> i64 {
@@ -384,6 +484,7 @@ fn build_context(
         ui,
         kind: config.kind,
         preset: config.preset(),
+        review: config.review_updates,
         selection_valid: state
             .selection
             .as_ref()
@@ -563,14 +664,14 @@ fn snapshot_of(state: &flake_updater_contracts::state::State) -> runner::Snapsho
 
 async fn publish_status(
     state: &flake_updater_contracts::state::State,
-    config: &Config,
-    session: &zbus::Connection,
+    shared: &Arc<runner::Shared>,
+    conditions: Conditions,
     status_tx: &tokio::sync::watch::Sender<String>,
     limiter: &mut service::SignalLimiter,
     last_phase: &mut Phase,
     started: Instant,
 ) {
-    let info = status_info(config, state);
+    let info = status_info(&shared.config, state, &shared.paths, conditions);
     let status = flake_updater_view::status(state, &info);
     let Ok(text) = serde_json::to_string(&status) else {
         return;
@@ -579,7 +680,7 @@ async fn publish_status(
     let force = *last_phase != state.phase;
     *last_phase = state.phase;
     if limiter.allow(started.elapsed(), force) {
-        let _ = service::emit_status_changed(session, text).await;
+        let _ = service::emit_status_changed(&shared.session, text).await;
     }
 }
 
@@ -623,19 +724,14 @@ async fn process_event(
     limiter: &mut service::SignalLimiter,
     last_phase: &mut Phase,
     started: Instant,
+    conditions: Conditions,
 ) -> Result<Outcome, String> {
     let effects = step_and_save(state, event, ctx, path)?;
     let restart = effects
         .iter()
         .any(|effect| matches!(effect, Effect::RestartDaemon));
     publish_status(
-        state,
-        &shared.config,
-        &shared.session,
-        status_tx,
-        limiter,
-        last_phase,
-        started,
+        state, shared, conditions, status_tx, limiter, last_phase, started,
     )
     .await;
     for effect in effects {
@@ -715,7 +811,8 @@ async fn run_daemon() -> ExitCode {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
 
-    let initial_info = status_info(&shared.config, &state);
+    let mut conditions = flake_updater_desktop::conditions().await;
+    let initial_info = status_info(&shared.config, &state, &shared.paths, conditions);
     let initial_text = serde_json::to_string(&flake_updater_view::status(&state, &initial_info))
         .unwrap_or_default();
     let (status_tx, status_rx) = tokio::sync::watch::channel(initial_text);
@@ -725,6 +822,7 @@ async fn run_daemon() -> ExitCode {
         service::DaemonInterface {
             requests: requests_tx.clone(),
             status: status_rx,
+            history_path: history::history_path(&state_dir),
         },
     )
     .await
@@ -755,6 +853,7 @@ async fn run_daemon() -> ExitCode {
         &mut limiter,
         &mut last_phase,
         started,
+        conditions,
     )
     .await
     {
@@ -773,8 +872,9 @@ async fn run_daemon() -> ExitCode {
         tokio::select! {
             _ = tokio::time::sleep(tick_delay) => {
                 ui = resolve_current_ui(&session, &shared.config).await;
+                conditions = flake_updater_desktop::conditions().await;
                 let ctx = build_context(&state, &shared.config, &boot_id, ui);
-                let outcome = process_event(&mut state, Event::Tick, &ctx, &path, &shared, &events_tx, &status_tx, &mut limiter, &mut last_phase, started).await;
+                let outcome = process_event(&mut state, Event::Tick, &ctx, &path, &shared, &events_tx, &status_tx, &mut limiter, &mut last_phase, started, conditions).await;
                 // A held popup is re-checked on every tick regardless of phase, so it
                 // opens soon after the desktop starts, and a notification the
                 // service was not yet listening for is not lost.
@@ -788,14 +888,14 @@ async fn run_daemon() -> ExitCode {
             }
             Some(event) = events_rx.recv() => {
                 let ctx = build_context(&state, &shared.config, &boot_id, ui);
-                let outcome = process_event(&mut state, event, &ctx, &path, &shared, &events_tx, &status_tx, &mut limiter, &mut last_phase, started).await;
+                let outcome = process_event(&mut state, event, &ctx, &path, &shared, &events_tx, &status_tx, &mut limiter, &mut last_phase, started, conditions).await;
                 if matches!(outcome, Ok(Outcome::Restart)) {
                     break;
                 }
             }
             Some(request) = requests_rx.recv() => {
                 let ctx = build_context(&state, &shared.config, &boot_id, ui);
-                let outcome = process_event(&mut state, request.event, &ctx, &path, &shared, &events_tx, &status_tx, &mut limiter, &mut last_phase, started).await;
+                let outcome = process_event(&mut state, request.event, &ctx, &path, &shared, &events_tx, &status_tx, &mut limiter, &mut last_phase, started, conditions).await;
                 let restart = matches!(outcome, Ok(Outcome::Restart));
                 let _ = request.reply.send(outcome.map(|_| ()));
                 if restart {
@@ -1089,6 +1189,7 @@ mod tests {
                 &mut limiter,
                 &mut last_phase,
                 started,
+                Conditions::default(),
             )
             .await;
 
@@ -1381,5 +1482,161 @@ mod tests {
         assert!(accepts_resolved(&config, &selection));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_history_entry(id: &str, time: i64) -> HistoryEntry {
+        HistoryEntry {
+            id: id.to_string(),
+            time,
+            kind: flake_updater_contracts::history::HistoryKind::Update,
+            result: flake_updater_contracts::history::HistoryResult::Installed,
+            summary: flake_updater_contracts::status::Summary {
+                old_revision: Some("abc1234".to_string()),
+                new_revision: "def5678".to_string(),
+                commits: Vec::new(),
+                commits_total: 0,
+                closure: None,
+                downloaded_bytes: 0,
+                failed_units: Vec::new(),
+                cleanup: None,
+            },
+            error: None,
+        }
+    }
+
+    #[test]
+    fn sanitized_lines_strips_control_characters_and_splits_on_newlines() {
+        let lines: Vec<String> =
+            sanitized_lines("first\u{1b}[31m line\nsecond\u{07}\u{9b} line").collect();
+        assert_eq!(
+            lines,
+            vec!["first[31m line".to_string(), "second line".to_string()]
+        );
+    }
+
+    #[test]
+    fn history_lines_reports_no_history_when_empty() {
+        assert_eq!(
+            history_lines(&[]),
+            vec!["No updates have been installed yet.".to_string()]
+        );
+    }
+
+    #[test]
+    fn history_lines_print_newest_first() {
+        let older = sample_history_entry("a", 1_700_000_000);
+        let newer = sample_history_entry("b", 1_700_003_600);
+        let entries = vec![older.clone(), newer.clone()];
+
+        let lines = history_lines(&entries);
+
+        assert!(lines[0].starts_with(&flake_updater_desktop::local_time(newer.time)));
+        let older_header_index = lines
+            .iter()
+            .position(|line| line.starts_with(&flake_updater_desktop::local_time(older.time)))
+            .expect("the older entry must still be printed");
+        assert!(older_header_index > 0);
+    }
+
+    #[test]
+    fn history_lines_indents_entry_detail_lines_by_two_spaces() {
+        let mut entry = sample_history_entry("a", 1_700_000_000);
+        entry.result = flake_updater_contracts::history::HistoryResult::Failed;
+        entry.error = Some("boom".to_string());
+        let detail_lines = entry.lines();
+        assert!(
+            !detail_lines.is_empty(),
+            "a failed entry must report at least the error"
+        );
+
+        let lines = history_lines(&[entry]);
+
+        for detail in detail_lines {
+            assert!(lines.contains(&format!("  {detail}")));
+        }
+    }
+
+    #[test]
+    fn history_lines_strips_control_characters_from_a_commit_subject() {
+        let mut entry = sample_history_entry("a", 1_700_000_000);
+        entry.summary.commits = vec![flake_updater_contracts::status::Commit {
+            id: "1234567abcdef".to_string(),
+            subject: "Bump\u{1b}[31m nixpkgs\u{07}\u{9b}".to_string(),
+            author: "someone".to_string(),
+            time: 0,
+        }];
+
+        let lines = history_lines(&[entry]);
+
+        let commit_line = lines
+            .iter()
+            .find(|line| line.contains("nixpkgs"))
+            .expect("the commit line must still be printed");
+        assert_eq!(commit_line, "  1234567 Bump[31m nixpkgs");
+        assert!(!commit_line.contains('\u{1b}'));
+        assert!(!commit_line.contains('\u{07}'));
+        assert!(!commit_line.contains('\u{9b}'));
+    }
+
+    #[test]
+    fn history_lines_splits_a_two_line_error_into_two_indented_lines() {
+        let mut entry = sample_history_entry("a", 1_700_000_000);
+        entry.result = flake_updater_contracts::history::HistoryResult::Failed;
+        entry.error = Some("first line\nsecond line".to_string());
+
+        let lines = history_lines(&[entry]);
+
+        assert!(lines.contains(&"  first line".to_string()));
+        assert!(lines.contains(&"  second line".to_string()));
+        assert!(
+            !lines.iter().any(|line| line.contains('\n')),
+            "no printed line may still carry an embedded line break"
+        );
+    }
+
+    #[test]
+    fn restart_after_install_is_false_for_home_manager() {
+        let config = Config::from_json(r#"{"kind":"home-manager"}"#).unwrap();
+        let state = State {
+            operation: Some(operation_with_toplevel("/nix/store/abc-system")),
+            ..State::default()
+        };
+        let dir = scratch_dir();
+        let paths = SystemPaths::detect(&dir);
+
+        assert!(!restart_after_install(&config, &state, &paths));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restart_after_install_is_false_without_a_built_toplevel() {
+        let config = Config::from_json(r#"{"kind":"nixos"}"#).unwrap();
+        let dir = scratch_dir();
+        let paths = SystemPaths::detect(&dir);
+
+        assert!(!restart_after_install(&config, &State::default(), &paths));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn operation_with_toplevel(toplevel: &str) -> flake_updater_contracts::state::Operation {
+        flake_updater_contracts::state::Operation {
+            id: "0123456789abcdef0123456789abcdef".to_string(),
+            roll_back_id: None,
+            recorded_id: None,
+            kind: flake_updater_contracts::state::OperationKind::Update,
+            tree: None,
+            at_boot: false,
+            target: flake_updater_contracts::state::Target {
+                revision: "deadbeef".to_string(),
+                commits: Vec::new(),
+                commits_total: 0,
+            },
+            old_revision: None,
+            toplevel: Some(toplevel.to_string()),
+            previous_toplevel: None,
+            summary: None,
+            roll_back_available: false,
+            rolled_back: false,
+        }
     }
 }

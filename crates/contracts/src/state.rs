@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::activation::ActivationReport;
+use crate::conditions::Conditions;
 use crate::config::{Selection, TargetKind, Ui};
 use crate::generations::GenerationSet;
+use crate::history::HistoryEntry;
 use crate::status::{
     Action, Blocker, CleanupResult, ClosureDiff, Commit, Failure, Phase, Popup, Progress, Relation,
     RunningSystem, Summary,
@@ -46,6 +48,8 @@ pub struct Operation {
     pub summary: Option<Summary>,
     pub roll_back_available: bool,
     pub rolled_back: bool,
+    #[serde(default)]
+    pub at_boot: bool,
 }
 
 /// Newest last, max 20.
@@ -129,6 +133,12 @@ pub struct State {
     pub target: Option<Target>,
     pub blocker: Option<Blocker>,
     pub operation: Option<Operation>,
+    /// A finished build with `ctx.review` that must be activated: see
+    /// `Phase::Ready`.
+    pub ready: bool,
+    /// A copy of the last operation that changed the profile, offering a
+    /// lasting roll back.
+    pub rollback: Option<Operation>,
     pub failure: Option<Failure>,
     pub selection: Option<Selection>,
     pub searched: Option<Search>,
@@ -228,6 +238,13 @@ pub enum Event {
     },
     SetupChecked(Result<SetupOutcome, SetupError>),
     LocalInspected(Option<LocalChanges>),
+    /// The system profile's toplevel, read for the lasting roll back offer.
+    ProfileRead(Option<String>),
+    /// The helper refused a roll back because the profile was changed
+    /// another way.
+    RollBackUnavailable {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +266,7 @@ pub enum Effect {
     Activate {
         operation_id: String,
         toplevel: String,
+        at_boot: bool,
     },
     RollBack {
         operation_id: String,
@@ -279,6 +297,7 @@ pub enum Effect {
         path: String,
         configuration: String,
     },
+    RecordHistory(Box<HistoryEntry>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,6 +312,8 @@ pub struct Context {
     pub kind: TargetKind,
     pub preset: bool,
     pub selection_valid: bool,
+    /// Whether a finished update stops at `ready` instead of activating.
+    pub review: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,6 +325,8 @@ pub struct StatusInfo {
     pub name: String,
     pub keep_generations: u32,
     pub last_check_text: Option<String>,
+    pub conditions: Conditions,
+    pub restart_after_install: bool,
 }
 
 #[cfg(test)]
@@ -358,6 +381,7 @@ mod tests {
             summary: None,
             roll_back_available: false,
             rolled_back: false,
+            at_boot: false,
         }
     }
 
@@ -378,6 +402,23 @@ mod tests {
         assert_eq!(operation.tree, None);
         assert_eq!(state.activations[0].tree, None);
         assert_eq!(state.tested, None);
+        assert!(!state.ready);
+        assert_eq!(state.rollback, None);
+    }
+
+    #[test]
+    fn a_ready_state_is_saved_with_a_phase_older_daemons_know() {
+        let state = State {
+            phase: Phase::Available,
+            ready: true,
+            operation: Some(operation()),
+            ..State::default()
+        };
+
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("\"phase\":\"available\""));
+        let read_back: State = serde_json::from_str(&json).unwrap();
+        assert!(read_back.ready);
     }
 
     #[test]

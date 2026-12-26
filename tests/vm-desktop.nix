@@ -280,6 +280,8 @@ nixosTest {
             assert False, output + "\n---\n" + listing
   ''
   + lib.optionalString (desktop == "gnome") ''
+    import time
+
     with subtest("a setup notification was sent, and `flake-updater show` opens the app"):
         # notify.log is subscribed before the daemon starts, so the one
         # Notify sent while setup is still open (and the popup held) is
@@ -291,12 +293,28 @@ nixosTest {
             _, output = machine.execute(run_as("alice", "flake-updater status --json"))
             _, notify_log = machine.execute("cat /tmp/notify.log 2>&1")
             assert False, output + "\n---\n" + notify_log
+        # Leaves the overview, so `show`'s window is what the screenshot
+        # sees.
+        machine.send_key("esc")
         # No notification-server UI to click headlessly; `show` is the
         # same Action::Show effect a click would invoke.
         machine.succeed(run_as("alice", "flake-updater show"))
         machine.wait_until_succeeds(
             run_as("alice", "busctl --user list") + " | grep -q io.github.gako358.FlakeUpdater"
         )
+        # The Escape above can come before the overview has settled, so it
+        # is still open here. One more Escape closes it if so; if it was
+        # already closed, this Escape instead hides the app's own window,
+        # so `show` and wait for it again. Done once, here, so every later
+        # GNOME screenshot keeps the overview closed and the app window
+        # focused for Ctrl+H.
+        machine.send_key("esc")
+        machine.succeed(run_as("alice", "flake-updater show"))
+        machine.wait_until_succeeds(
+            run_as("alice", "busctl --user list") + " | grep -q io.github.gako358.FlakeUpdater"
+        )
+        time.sleep(10)
+        machine.screenshot("gtk-setup")
   ''
   + lib.optionalString (desktop == "gnome") ''
     with subtest("the discovered folder is chosen and the configuration is ready"):
@@ -310,6 +328,60 @@ nixosTest {
             run_as("alice", "flake-updater status --json")
             + ' | grep -Eq ".phase.:.(idle|available|blocked)."'
         )
+
+    with subtest("an update is reviewed, then installed"):
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json")
+                + ' | grep -q "checking.:false"'
+                + " && "
+                + run_as("alice", "flake-updater status --json")
+                + ' | grep -qv "remote_revision.:null"',
+                timeout=90,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+
+        machine.succeed(run_as("alice", "flake-updater invoke update"))
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json")
+                + ' | grep -q ".phase.:.ready."',
+                timeout=90,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+
+        machine.succeed(run_as("alice", "flake-updater show"))
+        time.sleep(5)
+        machine.screenshot("gtk-ready")
+
+        machine.execute(
+            run_as(
+                "alice",
+                "gsettings set org.gnome.desktop.interface color-scheme prefer-dark",
+            )
+        )
+        time.sleep(2)
+        machine.screenshot("gtk-ready-dark")
+
+        machine.succeed(run_as("alice", "flake-updater invoke install"))
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json")
+                + ' | grep -q ".phase.:.done."',
+                timeout=120,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+        machine.screenshot("gtk-done")
+
+        machine.send_key("ctrl-h")
+        time.sleep(2)
+        machine.screenshot("gtk-history")
   ''
   + lib.optionalString (desktop == "cosmic") ''
     with subtest("a polkit agent is registered"):
@@ -361,11 +433,74 @@ nixosTest {
   ''
   + lib.optionalString (desktop == "hyprland") ''
     import time
+    import json
+
+    sig = machine.succeed("ls /run/user/1000/hypr").strip().splitlines()[0]
+
+    def hyprctl(cmd):
+        return run_as("alice", f"HYPRLAND_INSTANCE_SIGNATURE={sig} hyprctl {cmd}")
+
+    def panel_windows():
+        clients = json.loads(machine.succeed(hyprctl("-j clients")))
+        return [client for client in clients if client["title"] == "Flake Updater"]
+
+    def panel_status():
+        return json.loads(machine.succeed(run_as("alice", "flake-updater status --json")))
+
+    def wait_for_panel(count):
+        for _ in range(30):
+            if len(panel_windows()) == count:
+                # Let the opening animation and the size settle.
+                time.sleep(2)
+                return
+            time.sleep(1)
+        _, panel_log = machine.execute(
+            run_as("alice", "journalctl --user -u flake-updater-panel.service --no-pager -n 100 2>&1")
+        )
+        assert False, f"{panel_windows()}\n{panel_status()}\n{panel_log}"
+
+    monitor = json.loads(machine.succeed(hyprctl("-j monitors")))[0]
+
+    def pointer(events):
+        assert machine.qmp_client is not None
+        machine.qmp_client.send("input-send-event", {"events": events})
+        time.sleep(0.3)
+
+    def move(x, y):
+        pointer(
+            [
+                {"type": "abs", "data": {"axis": axis, "value": int(value * 32767 / size)}}
+                for axis, value, size in (
+                    ("x", x, monitor["width"]),
+                    ("y", y, monitor["height"]),
+                )
+            ]
+        )
+
+    def button(down):
+        pointer([{"type": "btn", "data": {"button": "left", "down": down}}])
+
+    def click_history_point():
+        # Re-read the position: a page switch can change the window's
+        # height, and Hyprland re-centers it.
+        window = panel_windows()[0]
+        x, y = window["at"]
+        w, _ = window["size"]
+        move(x + w - 72, y + 32)
+        button(True)
+        button(False)
 
     with subtest("the panel unit starts while the popup is held, without UWSM"):
         machine.wait_until_succeeds(
             run_as("alice", "systemctl --user is-active flake-updater-panel.service")
         )
+
+    with subtest("the panel is shown before setup is answered"):
+        machine.succeed(run_as("alice", "flake-updater show"))
+        wait_for_panel(1)
+        machine.screenshot("panel-setup")
+        machine.succeed(run_as("alice", "flake-updater invoke hide"))
+        wait_for_panel(0)
 
     with subtest("the setup is answered"):
         machine.succeed(
@@ -386,55 +521,9 @@ nixosTest {
         assert "Exec=flake-updater show" in desktop_entry, desktop_entry
 
     with subtest("the panel is a centered, movable window with a working close button"):
-        import json
-
-        sig = machine.succeed("ls /run/user/1000/hypr").strip().splitlines()[0]
-
-        def hyprctl(cmd):
-            return run_as("alice", f"HYPRLAND_INSTANCE_SIGNATURE={sig} hyprctl {cmd}")
-
-        def panel_windows():
-            clients = json.loads(machine.succeed(hyprctl("-j clients")))
-            return [client for client in clients if client["title"] == "Flake Updater"]
-
-        def panel_status():
-            return json.loads(machine.succeed(run_as("alice", "flake-updater status --json")))
-
-        def wait_for_panel(count):
-            for _ in range(30):
-                if len(panel_windows()) == count:
-                    # Let the opening animation and the size settle.
-                    time.sleep(2)
-                    return
-                time.sleep(1)
-            _, panel_log = machine.execute(
-                run_as("alice", "journalctl --user -u flake-updater-panel.service --no-pager -n 100 2>&1")
-            )
-            assert False, f"{panel_windows()}\n{panel_status()}\n{panel_log}"
-
-        monitor = json.loads(machine.succeed(hyprctl("-j monitors")))[0]
-
-        def pointer(events):
-            assert machine.qmp_client is not None
-            machine.qmp_client.send("input-send-event", {"events": events})
-            time.sleep(0.3)
-
-        def move(x, y):
-            pointer(
-                [
-                    {"type": "abs", "data": {"axis": axis, "value": int(value * 32767 / size)}}
-                    for axis, value, size in (
-                        ("x", x, monitor["width"]),
-                        ("y", y, monitor["height"]),
-                    )
-                ]
-            )
-
-        def button(down):
-            pointer([{"type": "btn", "data": {"button": "left", "down": down}}])
-
         machine.succeed(run_as("alice", "flake-updater show"))
         wait_for_panel(1)
+        machine.screenshot("panel-idle")
         window = panel_windows()[0]
         x, y = window["at"]
         w, h = window["size"]
@@ -468,7 +557,7 @@ nixosTest {
         assert panel_status()["popup"] == "none", panel_status()
 
     with subtest("a new commit is pushed to the mirror, and the update is found"):
-        machine.succeed(
+        pushed_commit = machine.succeed(
             run_as(
                 "alice",
                 "cd /tmp && rm -rf push && git clone -q /var/lib/flake-updater-fixture/mirror.git push "
@@ -478,17 +567,23 @@ nixosTest {
                 "&& echo change > push/CHANGE_MARKER "
                 "&& git -C push add CHANGE_MARKER "
                 "&& git -C push commit -qam change "
-                "&& git -C push push -q origin HEAD:main",
+                "&& git -C push push -q origin HEAD:main "
+                "&& git -C push rev-parse HEAD",
             )
-        )
+        ).strip()
         machine.succeed(run_as("alice", "flake-updater check"))
         # The fixture is never identified, so relation stays
         # unknown_revision/idle forever; Update is still valid once a
-        # target exists.
+        # target exists. remote_revision already holds the fixture's own
+        # initial commit before this push, so the exact pushed hash is
+        # checked instead of only "not null".
         try:
             machine.wait_until_succeeds(
                 run_as("alice", "flake-updater status --json")
-                + ' | grep -qv "remote_revision.:null"',
+                + f' | grep -q "remote_revision.:.{pushed_commit}."'
+                + " && "
+                + run_as("alice", "flake-updater status --json")
+                + ' | grep -q "checking.:false"',
                 timeout=60,
             )
         except Exception:
@@ -496,7 +591,31 @@ nixosTest {
             assert False, output
 
     with subtest("the update asks for the password and gets NoAgent"):
+        profile_before = machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
         machine.succeed(run_as("alice", "flake-updater invoke update"))
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json")
+                + ' | grep -q ".phase.:.ready."',
+                timeout=90,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+        profile_after = machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
+        assert profile_after == profile_before, profile_after
+
+        machine.succeed(run_as("alice", "flake-updater show"))
+        wait_for_panel(1)
+        machine.screenshot("panel-ready")
+
+        click_history_point()
+        time.sleep(2)
+        machine.screenshot("panel-history-empty")
+
+        click_history_point()
+
+        machine.succeed(run_as("alice", "flake-updater invoke install"))
         try:
             machine.wait_until_succeeds(
                 run_as("alice", "flake-updater status --json")
@@ -514,10 +633,6 @@ nixosTest {
         # A real interactive authentication: the polkit rule does not
         # answer for alice on Hyprland.
         machine.succeed(run_as("alice", "flake-updater invoke retry"))
-        sig = machine.succeed("ls /run/user/1000/hypr").strip().splitlines()[0]
-
-        def hyprctl(cmd):
-            return run_as("alice", f"HYPRLAND_INSTANCE_SIGNATURE={sig} hyprctl {cmd}")
 
         # No external signal for "the prompt now has keyboard focus";
         # wait for awaiting_password, then settle briefly.
@@ -527,6 +642,7 @@ nixosTest {
             timeout=30,
         )
         time.sleep(5)
+        machine.screenshot("panel-password")
         machine.send_chars("alice\n")
         try:
             machine.wait_until_succeeds(
@@ -540,13 +656,19 @@ nixosTest {
                 run_as("alice", "journalctl --user -u flake-updater-panel.service --no-pager -n 100 2>&1")
             )
             assert False, f"status={status!r}\nlayers={layers!r}\npanel_log={panel_log!r}"
+
+        machine.screenshot("panel-done")
+        click_history_point()
+        time.sleep(2)
+        machine.screenshot("panel-history")
+
         # Close (Done -> Idle), so the next subtest's Check is valid.
         machine.succeed(run_as("alice", "flake-updater invoke close"))
 
     with subtest("a second update, with polkit-gnome started first, never asks the panel"):
         # password_agent only ever latches true; restart the daemon for a
         # clean false before checking a second, already-agented attempt.
-        machine.succeed(
+        pushed_commit2 = machine.succeed(
             run_as(
                 "alice",
                 "cd /tmp && rm -rf push2 && git clone -q /var/lib/flake-updater-fixture/mirror.git push2 "
@@ -555,9 +677,10 @@ nixosTest {
                 "&& echo change2 > push2/CHANGE_MARKER "
                 "&& git -C push2 add CHANGE_MARKER "
                 "&& git -C push2 commit -qam change2 "
-                "&& git -C push2 push -q origin HEAD:main",
+                "&& git -C push2 push -q origin HEAD:main "
+                "&& git -C push2 rev-parse HEAD",
             )
-        )
+        ).strip()
         machine.succeed(
             run_as("alice", "systemctl --user restart flake-updater.service")
         )
@@ -569,12 +692,34 @@ nixosTest {
         )
         machine.wait_until_succeeds("pgrep -f polkit-gnome-authentication-agent-1")
         machine.succeed(run_as("alice", "flake-updater check"))
-        machine.wait_until_succeeds(
-            run_as("alice", "flake-updater status --json")
-            + ' | grep -qv "remote_revision.:null"',
-            timeout=60,
-        )
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json")
+                + f' | grep -q "remote_revision.:.{pushed_commit2}."'
+                + " && "
+                + run_as("alice", "flake-updater status --json")
+                + ' | grep -q "checking.:false"',
+                timeout=60,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+
+        profile_before = machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
         machine.succeed(run_as("alice", "flake-updater invoke update"))
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json")
+                + ' | grep -q ".phase.:.ready."',
+                timeout=90,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+        profile_after = machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
+        assert profile_after == profile_before, profile_after
+
+        machine.succeed(run_as("alice", "flake-updater invoke install"))
         # Wait for the real CheckAuthorization to actually be in flight
         # (awaiting_password), then give polkit-gnome time to receive and
         # sit on the request, before checking it never set password_agent.
