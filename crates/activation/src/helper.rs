@@ -40,6 +40,8 @@ fn map_error(error: zbus::Error) -> ActivationError {
         "NoAgent" => ActivationError::NoAgent(fallback(TEXT_NO_AGENT)),
         "NotAuthorized" => ActivationError::Refused(fallback(TEXT_NOT_AUTHORIZED)),
         "Busy" => ActivationError::Refused(fallback(TEXT_BUSY)),
+        // The fixed text always wins here, regardless of what detail the helper sent.
+        "NoRollBack" => ActivationError::NoRollBack(crate::TEXT_NO_ROLLBACK.to_string()),
         _ => ActivationError::Unavailable(fallback(name.as_str())),
     }
 }
@@ -48,6 +50,17 @@ pub(crate) async fn activate(operation_id: &str, toplevel: &str) -> Result<(), A
     let proxy = proxy().await?;
     proxy
         .call::<_, _, ()>("Activate", &(operation_id, toplevel))
+        .await
+        .map_err(map_error)
+}
+
+pub(crate) async fn activate_at_boot(
+    operation_id: &str,
+    toplevel: &str,
+) -> Result<(), ActivationError> {
+    let proxy = proxy().await?;
+    proxy
+        .call::<_, _, ()>("ActivateAtBoot", &(operation_id, toplevel))
         .await
         .map_err(map_error)
 }
@@ -139,6 +152,20 @@ mod tests {
         match map_error(error) {
             ActivationError::Refused(message) => assert_eq!(message, TEXT_BUSY),
             other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_roll_back_uses_the_fixed_text_even_when_the_helper_sends_a_different_detail() {
+        let error = method_error(
+            &format!("{HELPER_NAME}.Error.NoRollBack"),
+            Some("the system was changed in another way"),
+        );
+        match map_error(error) {
+            ActivationError::NoRollBack(message) => {
+                assert_eq!(message, crate::TEXT_NO_ROLLBACK);
+            }
+            other => panic!("expected NoRollBack, got {other:?}"),
         }
     }
 

@@ -20,7 +20,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn usage() -> std::process::ExitCode {
-    eprintln!("usage: flake-updater-helper serve | run activate|roll-back|clean ...");
+    eprintln!("usage: flake-updater-helper serve | run activate|activate-boot|roll-back|clean ...");
     std::process::ExitCode::from(2)
 }
 
@@ -72,6 +72,12 @@ fn run_main(args: &[String]) -> std::process::ExitCode {
                 return usage();
             };
             runner::activate(&tools, operation_id, uid, toplevel)
+        }
+        [kind, operation_id, uid, toplevel] if kind == "activate-boot" => {
+            let Ok(uid) = uid.parse::<u32>() else {
+                return usage();
+            };
+            runner::activate_at_boot(&tools, operation_id, uid, toplevel)
         }
         [kind, operation_id, uid] if kind == "roll-back" => {
             let Ok(uid) = uid.parse::<u32>() else {

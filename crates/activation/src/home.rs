@@ -51,9 +51,15 @@ pub(crate) async fn spawn_activate(
 }
 
 pub(crate) async fn spawn_roll_back(
+    state_dir: &Path,
     operation_id: &str,
     failed_operation_id: &str,
 ) -> Result<(), ActivationError> {
+    if roll_back_target(state_dir, &home_profile(), failed_operation_id).is_none() {
+        return Err(ActivationError::NoRollBack(
+            crate::TEXT_NO_ROLLBACK.to_string(),
+        ));
+    }
     spawn_unit(&[
         "internal-home",
         "roll-back",
@@ -190,42 +196,125 @@ fn read_rollback(state_dir: &Path) -> Option<Value> {
     read_json(&rollback_path(state_dir))
 }
 
-fn rollback_toplevel(state_dir: &Path) -> Option<String> {
-    read_rollback(state_dir)?
-        .get("toplevel")?
-        .as_str()
-        .map(str::to_string)
+/// Fields: `operation_id`, `toplevel`, `settled`, `attempted`. The same rules as the system's
+/// record, minus `uid`, which is system-only. `attempted` missing in JSON reads as empty,
+/// meaning unknown: a record written before this field existed.
+struct RollbackRecord {
+    operation_id: String,
+    toplevel: String,
+    settled: bool,
+    attempted: Vec<String>,
 }
 
-fn write_rollback(state_dir: &Path, operation_id: &str, toplevel: Option<&str>) {
-    let _ = write_json(
-        &rollback_path(state_dir),
-        &json!({ "operation_id": operation_id, "toplevel": toplevel, "settled": false }),
-    );
-}
-
-/// If an unsettled record exists, keep its toplevel and update only `operation_id`. Returns
-/// `true` when such a record already existed, meaning the profile was left changed by an
-/// earlier, still unsettled, operation.
-fn start_rollback_record(state_dir: &Path, operation_id: &str, previous: Option<&str>) -> bool {
-    match read_rollback(state_dir) {
-        Some(mut existing) if existing.get("settled") == Some(&Value::Bool(false)) => {
-            existing["operation_id"] = json!(operation_id);
-            let _ = write_json(&rollback_path(state_dir), &existing);
-            true
-        }
-        _ => {
-            write_rollback(state_dir, operation_id, previous);
-            false
-        }
+impl RollbackRecord {
+    fn from_value(value: &Value) -> Option<RollbackRecord> {
+        Some(RollbackRecord {
+            operation_id: value.get("operation_id")?.as_str()?.to_string(),
+            toplevel: value.get("toplevel")?.as_str()?.to_string(),
+            settled: value.get("settled")?.as_bool()?,
+            attempted: value
+                .get("attempted")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
     }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "operation_id": self.operation_id,
+            "toplevel": self.toplevel,
+            "settled": self.settled,
+            "attempted": self.attempted,
+        })
+    }
+}
+
+fn read_rollback_record(state_dir: &Path) -> Option<RollbackRecord> {
+    RollbackRecord::from_value(&read_rollback(state_dir)?)
+}
+
+fn write_rollback_record(state_dir: &Path, record: &RollbackRecord) -> std::io::Result<()> {
+    write_json(&rollback_path(state_dir), &record.to_value())
+}
+
+fn rollback_toplevel(state_dir: &Path) -> Option<String> {
+    read_rollback_record(state_dir).map(|record| record.toplevel)
+}
+
+/// Continues an existing unsettled record only while the current profile is still one it
+/// already knows about (its own `toplevel`, or something in `attempted`); otherwise starts a
+/// fresh record with the current profile as `toplevel`. Either way, `target` is appended to
+/// `attempted` before the profile is set. Returns whether an existing record was continued,
+/// meaning the profile was already left changed by an earlier, still-unsettled, operation.
+fn start_rollback_record(
+    state_dir: &Path,
+    operation_id: &str,
+    current: Option<&str>,
+    target: &str,
+) -> std::io::Result<bool> {
+    let existing = read_rollback_record(state_dir)
+        .filter(|record| !record.settled)
+        .filter(|record| can_continue(record, current));
+    let continuing = existing.is_some();
+
+    let mut record = existing.unwrap_or_else(|| RollbackRecord {
+        operation_id: operation_id.to_string(),
+        toplevel: current.unwrap_or_default().to_string(),
+        settled: false,
+        attempted: Vec::new(),
+    });
+    record.operation_id = operation_id.to_string();
+    if continuing
+        && record.attempted.is_empty()
+        && let Some(current) = current
+    {
+        record.attempted.push(current.to_string());
+    }
+    record.attempted.push(target.to_string());
+    write_rollback_record(state_dir, &record)?;
+    Ok(continuing)
+}
+
+fn can_continue(record: &RollbackRecord, current: Option<&str>) -> bool {
+    record.attempted.is_empty()
+        || current.is_some_and(|value| record.attempted.iter().any(|a| a == value))
+}
+
+/// Refuses a roll back when the profile was changed another way, and also requires the
+/// target generation to still exist. Used both before spawning the roll-back unit and inside
+/// it; never changes `operation_id`, so a retried roll back with a fresh operation id still
+/// matches the same record.
+fn roll_back_target(state_dir: &Path, profile: &Path, failed_operation_id: &str) -> Option<String> {
+    let record = read_rollback_record(state_dir)?;
+    if record.operation_id != failed_operation_id {
+        return None;
+    }
+    if !can_roll_back(&record, current_toplevel(profile).as_deref()) {
+        return None;
+    }
+    Path::new(&record.toplevel)
+        .exists()
+        .then_some(record.toplevel)
+}
+
+fn can_roll_back(record: &RollbackRecord, current: Option<&str>) -> bool {
+    record.attempted.is_empty()
+        || current.is_some_and(|value| {
+            record.attempted.iter().any(|a| a == value) || value == record.toplevel
+        })
 }
 
 /// Set unless the outcome is failed.
 fn mark_settled(state_dir: &Path, settled: bool) {
-    if let Some(mut value) = read_rollback(state_dir) {
-        value["settled"] = json!(settled);
-        let _ = write_json(&rollback_path(state_dir), &value);
+    if let Some(mut record) = read_rollback_record(state_dir) {
+        record.settled = settled;
+        let _ = write_rollback_record(state_dir, &record);
     }
 }
 
@@ -407,7 +496,30 @@ fn run_activate(state_dir: &Path, operation_id: String, generation: String) -> E
     // An inherited unsettled record means an earlier, not yet settled, operation already
     // changed the profile; that stays true for this operation even if it fails before running
     // anything itself.
-    let inherited_unsettled = start_rollback_record(state_dir, &operation_id, previous.as_deref());
+    let inherited_unsettled =
+        match start_rollback_record(state_dir, &operation_id, previous.as_deref(), &generation) {
+            Ok(inherited_unsettled) => inherited_unsettled,
+            Err(error) => {
+                let report = ActivationReport {
+                    operation_id,
+                    uid: current_uid(),
+                    kind: ActivationKind::Activate,
+                    state: ActivationState::Finished,
+                    outcome: Some(ActivationOutcome::Failed),
+                    exit_code: None,
+                    toplevel: generation,
+                    previous_toplevel: previous,
+                    profile_changed: false,
+                    message: Some(format!("Could not record the rollback target: {error}")),
+                    failed_units: Vec::new(),
+                    log: Vec::new(),
+                    removed: 0,
+                    freed: None,
+                };
+                write_report(state_dir, &report);
+                return ExitCode::FAILURE;
+            }
+        };
 
     let mut report = ActivationReport {
         operation_id: operation_id.clone(),
@@ -456,20 +568,7 @@ fn run_activate(state_dir: &Path, operation_id: String, generation: String) -> E
 
 fn run_roll_back(state_dir: &Path, operation_id: String, failed_operation_id: String) -> ExitCode {
     let profile = home_profile();
-    let rollback = read_rollback(state_dir);
-    let matches_failed = rollback
-        .as_ref()
-        .and_then(|value| value.get("operation_id"))
-        .and_then(Value::as_str)
-        == Some(failed_operation_id.as_str());
-    let toplevel = matches_failed
-        .then_some(rollback.as_ref())
-        .flatten()
-        .and_then(|value| value.get("toplevel"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let Some(toplevel) = toplevel else {
+    let Some(toplevel) = roll_back_target(state_dir, &profile, &failed_operation_id) else {
         let report = ActivationReport {
             operation_id,
             uid: current_uid(),
