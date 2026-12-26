@@ -37,6 +37,8 @@ pub enum Command {
         clean: Option<u32>,
     },
     Show,
+    Test,
+    Switch,
     Clean {
         #[arg(long, value_parser = keep_value_parser())]
         keep: Option<u32>,
@@ -141,6 +143,12 @@ mod tests {
     fn watch_requires_the_json_flag() {
         assert!(Cli::try_parse_from(["flake-updater", "watch"]).is_err());
         assert_eq!(parse(&["watch", "--json"]), Command::Watch { json: true });
+    }
+
+    #[test]
+    fn test_and_switch_parse() {
+        assert_eq!(parse(&["test"]), Command::Test);
+        assert_eq!(parse(&["switch"]), Command::Switch);
     }
 
     #[test]

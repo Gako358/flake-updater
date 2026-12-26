@@ -1,7 +1,8 @@
 use flake_updater_contracts::config::{Selection, TargetKind};
 use flake_updater_contracts::generations::{Generation, GenerationSet};
 use flake_updater_contracts::state::{
-    CleanupRun, Operation, SetupState, State, StatusInfo, Target,
+    CleanupRun, LocalChanges, Operation, OperationKind, PendingBoot, SetupState, State, StatusInfo,
+    Target,
 };
 use flake_updater_contracts::status::{
     Action, Blocker, ButtonStyle, CleanupResult, Commit, Failure, FailureStage, Phase, Popup,
@@ -36,6 +37,37 @@ fn commit(subject: &str) -> Commit {
         subject: subject.to_string(),
         author: "a".to_string(),
         time: 0,
+    }
+}
+
+fn local_changes(tree: &str, changed: u32, unpushed: u32, untracked: u32) -> LocalChanges {
+    LocalChanges {
+        head: "deadbeef".to_string(),
+        tree: tree.to_string(),
+        changed,
+        unpushed,
+        untracked,
+    }
+}
+
+fn operation_with_kind(kind: OperationKind) -> Operation {
+    Operation {
+        id: "op".to_string(),
+        roll_back_id: None,
+        recorded_id: None,
+        kind,
+        tree: None,
+        target: Target {
+            revision: "deadbeef".to_string(),
+            commits: vec![],
+            commits_total: 0,
+        },
+        old_revision: None,
+        toplevel: None,
+        previous_toplevel: None,
+        summary: None,
+        roll_back_available: false,
+        rolled_back: false,
     }
 }
 
@@ -488,6 +520,8 @@ fn done_without_failed_units() {
         phase: Phase::Done,
         operation: Some(Operation {
             id: "op".to_string(),
+            kind: OperationKind::Update,
+            tree: None,
             target: Target {
                 revision: "deadbeef".to_string(),
                 commits: vec![],
@@ -516,6 +550,8 @@ fn done_with_failed_units_is_plural_and_offers_roll_back() {
         phase: Phase::Done,
         operation: Some(Operation {
             id: "op".to_string(),
+            kind: OperationKind::Update,
+            tree: None,
             target: Target {
                 revision: "deadbeef".to_string(),
                 commits: vec![],
@@ -576,6 +612,8 @@ fn done_rolled_back() {
         phase: Phase::Done,
         operation: Some(Operation {
             id: "op".to_string(),
+            kind: OperationKind::Update,
+            tree: None,
             target: Target {
                 revision: "deadbeef".to_string(),
                 commits: vec![],
@@ -636,6 +674,8 @@ fn failed_activate_offers_roll_back_when_available() {
         }),
         operation: Some(Operation {
             id: "op".to_string(),
+            kind: OperationKind::Update,
+            tree: None,
             target: Target {
                 revision: "deadbeef".to_string(),
                 commits: vec![],
@@ -675,6 +715,8 @@ fn failed_roll_back_does_not_offer_roll_back_again() {
         }),
         operation: Some(Operation {
             id: "op".to_string(),
+            kind: OperationKind::Update,
+            tree: None,
             target: Target {
                 revision: "deadbeef".to_string(),
                 commits: vec![],
@@ -898,29 +940,6 @@ fn setup_pick_configuration_without_preset_offers_another_folder() {
 }
 
 #[test]
-fn setup_pick_configuration_with_preset_has_no_other_folder_button() {
-    let state = State {
-        phase: Phase::Setup,
-        setup: SetupState {
-            path: "/home/me/nixos".to_string(),
-            configurations: vec!["host".to_string()],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let status_info = info(TargetKind::Nixos, true);
-    let status = flake_updater_view::status(&state, &status_info);
-    assert!(
-        !status
-            .view
-            .buttons
-            .iter()
-            .any(|b| b.action == Action::Setup)
-    );
-    assert_eq!(status.view.buttons.len(), 1);
-}
-
-#[test]
 fn setup_error_without_preset_has_no_check_again_button() {
     let state = State {
         phase: Phase::Setup,
@@ -947,16 +966,19 @@ fn setup_error_without_preset_has_no_check_again_button() {
 
 #[test]
 fn setup_error_with_preset_has_a_check_again_button() {
+    let error = "This flake has no configuration called me@host or me. Set services.flake-updater.settings.configuration to one of: laptop, work.";
     let state = State {
         phase: Phase::Setup,
         setup: SetupState {
-            error: Some("The remote could not be reached.".to_string()),
+            error: Some(error.to_string()),
             ..Default::default()
         },
         ..Default::default()
     };
-    let status_info = info(TargetKind::Nixos, true);
+    let status_info = info(TargetKind::HomeManager, true);
     let status = flake_updater_view::status(&state, &status_info);
+    assert_eq!(status.view.title, "Could not read your configuration");
+    assert_eq!(status.view.message, error);
     assert!(
         status
             .view
@@ -964,4 +986,367 @@ fn setup_error_with_preset_has_a_check_again_button() {
             .iter()
             .any(|b| b.action == Action::Check)
     );
+}
+
+#[test]
+fn a_preset_never_shows_setup_choices() {
+    let status_info = info(TargetKind::Nixos, true);
+
+    let busy_state = State {
+        phase: Phase::Setup,
+        setup: SetupState {
+            busy: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let busy = flake_updater_view::status(&busy_state, &status_info);
+    assert_eq!(busy.view.title, "Starting");
+    assert!(busy.setup.is_none());
+
+    let error_state = State {
+        phase: Phase::Setup,
+        setup: SetupState {
+            error: Some("This flake has no configuration called my-host.".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let error = flake_updater_view::status(&error_state, &status_info);
+    assert_eq!(error.view.title, "Could not read your configuration");
+    assert!(error.setup.is_none());
+
+    let offline_state = State {
+        phase: Phase::Setup,
+        last_check_error: Some("The remote could not be reached.".to_string()),
+        ..Default::default()
+    };
+    let offline = flake_updater_view::status(&offline_state, &status_info);
+    assert_eq!(offline.view.title, "Could not check for updates");
+    assert!(offline.setup.is_none());
+}
+
+#[test]
+fn local_changes_add_test_and_switch_to_every_resting_view() {
+    let status_info = info(TargetKind::Nixos, false);
+    let changes = local_changes("tree", 2, 1, 0);
+
+    let idle = State {
+        phase: Phase::Idle,
+        selection: Some(selection()),
+        relation: Relation::UpToDate,
+        local: Some(changes.clone()),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&idle, &status_info);
+    let last_two = &status.view.buttons[status.view.buttons.len() - 2..];
+    assert_eq!(last_two[0].action, Action::Test);
+    assert_eq!(last_two[1].action, Action::Switch);
+
+    let available = State {
+        phase: Phase::Available,
+        selection: Some(selection()),
+        target: Some(Target {
+            revision: "deadbeef".to_string(),
+            commits: vec![],
+            commits_total: 1,
+        }),
+        local: Some(changes.clone()),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&available, &status_info);
+    let last_two = &status.view.buttons[status.view.buttons.len() - 2..];
+    assert_eq!(last_two[0].action, Action::Test);
+    assert_eq!(last_two[1].action, Action::Switch);
+
+    let blocked = State {
+        phase: Phase::Blocked,
+        selection: Some(selection()),
+        blocker: Some(Blocker::UncommittedChanges {
+            count: 1,
+            files: vec![],
+        }),
+        local: Some(changes),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&blocked, &status_info);
+    let last_two = &status.view.buttons[status.view.buttons.len() - 2..];
+    assert_eq!(last_two[0].action, Action::Test);
+    assert_eq!(last_two[1].action, Action::Switch);
+}
+
+#[test]
+fn no_local_changes_adds_no_buttons() {
+    let state = State {
+        phase: Phase::Idle,
+        selection: Some(selection()),
+        relation: Relation::UpToDate,
+        ..Default::default()
+    };
+    let status_info = info(TargetKind::Nixos, false);
+    let status = flake_updater_view::status(&state, &status_info);
+    assert!(
+        !status
+            .view
+            .buttons
+            .iter()
+            .any(|b| b.action == Action::Test || b.action == Action::Switch)
+    );
+}
+
+#[test]
+fn untracked_files_are_mentioned() {
+    let state = State {
+        phase: Phase::Idle,
+        selection: Some(selection()),
+        relation: Relation::UpToDate,
+        local: Some(local_changes("tree", 1, 0, 3)),
+        ..Default::default()
+    };
+    let status_info = info(TargetKind::Nixos, false);
+    let status = flake_updater_view::status(&state, &status_info);
+    assert!(
+        status
+            .view
+            .details
+            .iter()
+            .any(|d| d == "Files that git does not track are left out (3). Add them with git add.")
+    );
+}
+
+#[test]
+fn local_changes_are_counted_and_zero_parts_are_left_out() {
+    let status_info = info(TargetKind::Nixos, false);
+    let cases = [
+        (
+            2,
+            3,
+            "Your checkout has 2 uncommitted changes and 3 unpushed commits.",
+        ),
+        (
+            1,
+            1,
+            "Your checkout has 1 uncommitted change and 1 unpushed commit.",
+        ),
+        (1, 0, "Your checkout has 1 uncommitted change."),
+        (2, 0, "Your checkout has 2 uncommitted changes."),
+        (0, 1, "Your checkout has 1 unpushed commit."),
+        (0, 2, "Your checkout has 2 unpushed commits."),
+    ];
+    for (changed, unpushed, expected) in cases {
+        let state = State {
+            phase: Phase::Idle,
+            selection: Some(selection()),
+            relation: Relation::UpToDate,
+            local: Some(local_changes("tree", changed, unpushed, 0)),
+            ..Default::default()
+        };
+        let status = flake_updater_view::status(&state, &status_info);
+        assert_eq!(
+            status.view.details,
+            vec![
+                "Follows main in https://example.invalid/flake.git for host.".to_string(),
+                expected.to_string(),
+                "Warning: these changes have not passed the test.".to_string(),
+            ]
+        );
+    }
+}
+
+#[test]
+fn untested_changes_warn_and_tested_changes_do_not() {
+    let status_info = info(TargetKind::Nixos, false);
+    let changes = local_changes("tree", 1, 0, 0);
+
+    let untested = State {
+        phase: Phase::Idle,
+        selection: Some(selection()),
+        relation: Relation::UpToDate,
+        local: Some(changes.clone()),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&untested, &status_info);
+    assert!(
+        status
+            .view
+            .details
+            .iter()
+            .any(|d| d == "Warning: these changes have not passed the test.")
+    );
+
+    let tested = State {
+        phase: Phase::Idle,
+        selection: Some(selection()),
+        relation: Relation::UpToDate,
+        local: Some(changes.clone()),
+        tested: Some(changes.tree.clone()),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&tested, &status_info);
+    assert!(
+        status
+            .view
+            .details
+            .iter()
+            .any(|d| d == "These changes passed the test.")
+    );
+}
+
+#[test]
+fn testing_and_switching_have_their_own_titles() {
+    let status_info = info(TargetKind::Nixos, false);
+
+    let testing = State {
+        phase: Phase::Building,
+        operation: Some(operation_with_kind(OperationKind::Test)),
+        progress: Some(Progress {
+            percent: 50,
+            text: "Checking the flake".to_string(),
+        }),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&testing, &status_info);
+    assert_eq!(status.view.title, "Testing your changes");
+    assert_eq!(
+        status.view.message,
+        "Checking the flake You can close this window. The test continues."
+    );
+
+    let switching = State {
+        phase: Phase::Building,
+        operation: Some(operation_with_kind(OperationKind::Switch)),
+        progress: Some(Progress {
+            percent: 50,
+            text: "Building".to_string(),
+        }),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&switching, &status_info);
+    assert_eq!(status.view.title, "Switching to your changes");
+    assert_eq!(
+        status.view.message,
+        "Building You can close this window. The switch continues."
+    );
+}
+
+#[test]
+fn a_passed_test_offers_the_switch_even_when_a_restart_is_pending() {
+    let state = State {
+        phase: Phase::Done,
+        operation: Some(operation_with_kind(OperationKind::Test)),
+        restart_required: true,
+        tested: Some("tree".to_string()),
+        ..Default::default()
+    };
+    let status_info = info(TargetKind::Nixos, false);
+    let status = flake_updater_view::status(&state, &status_info);
+    assert_eq!(status.view.title, "Test passed");
+    assert!(
+        status
+            .view
+            .buttons
+            .iter()
+            .any(|b| b.action == Action::Switch && b.style == ButtonStyle::Primary)
+    );
+}
+
+#[test]
+fn a_switch_that_needs_a_restart_says_so() {
+    let status_info = info(TargetKind::Nixos, false);
+
+    let pending_boot = State {
+        phase: Phase::Done,
+        operation: Some(operation_with_kind(OperationKind::Switch)),
+        restart_required: true,
+        pending_boot: Some(PendingBoot {
+            boot_id: "boot".to_string(),
+            revision: "deadbeef".to_string(),
+        }),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&pending_boot, &status_info);
+    assert_eq!(status.view.title, "Restart to finish the switch");
+    assert_eq!(
+        status.view.message,
+        "The changes take effect after a restart."
+    );
+
+    let new_kernel = State {
+        phase: Phase::Done,
+        operation: Some(operation_with_kind(OperationKind::Switch)),
+        restart_required: true,
+        pending_boot: None,
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&new_kernel, &status_info);
+    assert_eq!(status.view.title, "Restart to finish the switch");
+    assert_eq!(
+        status.view.message,
+        "The new kernel is used after a restart."
+    );
+}
+
+#[test]
+fn a_passed_test_warns_when_the_files_changed_afterwards() {
+    let state = State {
+        phase: Phase::Done,
+        operation: Some(operation_with_kind(OperationKind::Test)),
+        tested: Some("old-tree".to_string()),
+        local: Some(local_changes("new-tree", 1, 0, 0)),
+        ..Default::default()
+    };
+    let status_info = info(TargetKind::Nixos, false);
+    let status = flake_updater_view::status(&state, &status_info);
+    assert_eq!(status.view.title, "Test passed");
+    assert!(
+        status
+            .view
+            .details
+            .iter()
+            .any(|d| d == "Warning: these changes have not passed the test.")
+    );
+}
+
+#[test]
+fn a_switch_has_its_own_done_failed_and_rolled_back_texts() {
+    let status_info = info(TargetKind::Nixos, false);
+
+    let done = State {
+        phase: Phase::Done,
+        operation: Some(operation_with_kind(OperationKind::Switch)),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&done, &status_info);
+    assert_eq!(status.view.title, "Changes installed");
+    assert_eq!(
+        status.view.message,
+        "The system now runs your local changes."
+    );
+
+    let mut rolled_back_operation = operation_with_kind(OperationKind::Switch);
+    rolled_back_operation.rolled_back = true;
+    let rolled_back = State {
+        phase: Phase::Done,
+        operation: Some(rolled_back_operation),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&rolled_back, &status_info);
+    assert_eq!(status.view.title, "Previous system restored");
+    assert_eq!(
+        status.view.message,
+        "Your local changes are no longer installed."
+    );
+
+    let failed = State {
+        phase: Phase::Failed,
+        operation: Some(operation_with_kind(OperationKind::Switch)),
+        failure: Some(Failure {
+            stage: FailureStage::Activate,
+            message: "activation failed".to_string(),
+            log: vec![],
+        }),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&failed, &status_info);
+    assert_eq!(status.view.title, "Switch failed");
 }

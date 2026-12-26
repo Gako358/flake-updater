@@ -58,6 +58,31 @@ let
     )
     && expect "enable-only: no revision" (enableOnlyCfg.system.configurationRevision == null);
 
+  # Case: enable = true plus settings.checkout alone is a complete setup.
+  checkoutOnlyCfg =
+    (evalNixos {
+      modules = [
+        {
+          services.flake-updater = {
+            enable = true;
+            settings.checkout = "/home/alice/dotfiles";
+          };
+        }
+      ];
+    }).config;
+  caseCheckoutOnly =
+    checkClean "checkout-only" checkoutOnlyCfg
+    && expect "checkout-only: config file" (
+      readJSON checkoutOnlyCfg.environment.etc."flake-updater/config.json".source == {
+        kind = "nixos";
+        host_name = "testhost";
+        checkout = "/home/alice/dotfiles";
+        interval_minutes = 240;
+        ui = "auto";
+        keep_generations = 3;
+      }
+    );
+
   # Case: revision found via specialArgs.self.rev.
   revisionFromSelfCfg =
     (evalNixos {
@@ -175,6 +200,7 @@ let
 
   nixosOk =
     caseEnableOnly
+    && caseCheckoutOnly
     && caseRevisionFromSelf
     && caseRevisionFromInputsSelf
     && caseRevisionFromModuleArgs
@@ -246,7 +272,29 @@ let
       lib.hasInfix "5555555555555555555555555555555555555555" homeRevisionCfg.home.extraBuilderCommands
     );
 
-  homeOk = caseHomeEnableOnly && caseHomeRevision;
+  # Case: enable = true plus settings.checkout alone is a complete setup.
+  homeCheckoutOnlyCfg =
+    (evalHome {
+      modules = [
+        {
+          services.flake-updater = {
+            enable = true;
+            settings.checkout = "/home/alice/dotfiles";
+          };
+        }
+      ];
+    }).config;
+  caseHomeCheckoutOnly = expect "home checkout-only: config file" (
+    readJSON homeCheckoutOnlyCfg.xdg.configFile."flake-updater/config.json".source == {
+      kind = "home-manager";
+      checkout = "/home/alice/dotfiles";
+      interval_minutes = 240;
+      ui = "auto";
+      keep_generations = 3;
+    }
+  );
+
+  homeOk = caseHomeEnableOnly && caseHomeCheckoutOnly && caseHomeRevision;
 in
 {
   nixosModuleTest =

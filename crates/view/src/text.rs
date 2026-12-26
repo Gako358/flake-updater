@@ -1,4 +1,5 @@
 use flake_updater_contracts::config::TargetKind;
+use flake_updater_contracts::state::LocalChanges;
 use flake_updater_contracts::status::{Blocker, CleanupResult};
 
 pub const NO_AGENT_REFUSAL: &str = "No password dialog is available in this session. Start a polkit authentication agent and try again.";
@@ -30,6 +31,37 @@ pub fn blocker_sentence(blocker: &Blocker, branch: &str) -> String {
             plural_word(*count, "commit")
         ),
         Blocker::MergeRefused { message } => message.clone(),
+    }
+}
+
+pub fn local_changes_detail(local: &LocalChanges) -> String {
+    let mut parts = Vec::new();
+    if local.changed > 0 {
+        parts.push(format!(
+            "{} uncommitted {}",
+            local.changed,
+            plural_word(local.changed, "change")
+        ));
+    }
+    if local.unpushed > 0 {
+        parts.push(format!(
+            "{} unpushed {}",
+            local.unpushed,
+            plural_word(local.unpushed, "commit")
+        ));
+    }
+    format!("Your checkout has {}.", parts.join(" and "))
+}
+
+pub fn untracked_detail(count: u32) -> String {
+    format!("Files that git does not track are left out ({count}). Add them with git add.")
+}
+
+pub fn tested_detail(passed: bool) -> &'static str {
+    if passed {
+        "These changes passed the test."
+    } else {
+        "Warning: these changes have not passed the test."
     }
 }
 

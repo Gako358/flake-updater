@@ -30,7 +30,7 @@ The panel is a separate process and does not interfere with your own Quickshell 
 
 ## Install
 
-Add flake-updater as an input, import the module, and enable it. No other configuration is needed unless you want to customize it.
+Add flake-updater as an input, import the module, set `enable = true;` and point `settings.checkout` at your flake's checkout. That is the whole setup: no question is asked, and the app is ready as soon as it starts. Without `checkout` or `remote`, the daemon instead runs the interactive setup described in [First start](#first-start).
 
 ### With flake-parts (like the author's dotfiles)
 
@@ -48,6 +48,7 @@ inputs.flake-updater = {
   flake.nixosModules.programs-flake-updater = {
     imports = [ inputs.flake-updater.nixosModules.default ];
     services.flake-updater.enable = true;
+    services.flake-updater.settings.checkout = "/home/alice/dotfiles";
   };
 }
 ```
@@ -61,7 +62,10 @@ outputs = { self, nixpkgs, flake-updater, ... }: {
     modules = [
       ./configuration.nix
       flake-updater.nixosModules.default
-      { services.flake-updater.enable = true; }
+      {
+        services.flake-updater.enable = true;
+        services.flake-updater.settings.checkout = "/home/alice/dotfiles";
+      }
     ];
   };
 };
@@ -75,7 +79,10 @@ homeConfigurations."alice@laptop" = home-manager.lib.homeManagerConfiguration {
   modules = [
     ./home.nix
     flake-updater.homeModules.default
-    { services.flake-updater.enable = true; }
+    {
+      services.flake-updater.enable = true;
+      services.flake-updater.settings.checkout = "/home/alice/dotfiles";
+    }
   ];
 };
 ```
@@ -90,16 +97,18 @@ specialArgs = { inherit inputs; };
 extraSpecialArgs = { inherit inputs; };
 ```
 
-To skip the first-start questions and use a preset folder or remote:
-
 ```nix
 services.flake-updater.settings = {
   checkout = "/home/alice/dotfiles";  # or remote only, to build without a local folder
-  branch = "main";
-  configuration = "laptop";
+  branch = "main";  # only needed when you do not follow the remote's default branch
+  configuration = "laptop";  # only needed when it differs from the expected name
   keepGenerations = 5;  # default 3
 };
 ```
+
+`branch` and `configuration` are both optional even with `checkout` or `remote` set: the remote's default branch is used otherwise, and `configuration` defaults to the host name on NixOS, or to `user@host` falling back to `user` on Home Manager. For Home Manager, setting `configuration` also lets the daemon start without fetching or evaluating the flake.
+
+If you are upgrading from an older version and had saved a folder whose configuration name differs from your host name, set `settings.configuration` to that name: the saved choice itself is dropped by the upgrade.
 
 ## First start
 
@@ -109,7 +118,12 @@ A popup shows the folders found. Choose one or type a path to use another. The s
 
 If you later want to change the folder, use `flake-updater setup` or the "Change folder" button in the popup.
 
-**Systems that wipe the root at boot:** The state directory is `${XDG_STATE_HOME:-~/.local/state}/flake-updater`. With impermanence or other tools that erase the root partition at reboot, you must keep this directory to remember the folder choice and rollback records.
+**Systems that wipe the root at boot:** The state directory is `${XDG_STATE_HOME:-~/.local/state}/flake-updater`. With `checkout` or `remote` configured, everything works with an empty state directory: nothing is asked again, and updates, Test and Switch keep working. Without either, the folder choice itself is lost and asked for again. With impermanence or other tools that erase the root partition at reboot, losing the state directory loses:
+- "Later" and not offering a rolled back update again, both forgotten.
+- That your changes passed the test, so the warning in the popup returns.
+- The exact content of a local switch: after a reboot the system can be called up to date despite uncommitted changes, or the pushed commit can be offered once more.
+- A full fetch of the repository, repeated after every boot.
+- The commit a system without a clean revision was built from, searched for again after every boot.
 
 **Unknown running commit:** When the daemon starts, it identifies which commit your running system came from. If the commit cannot be determined, the updater stays quiet. It offers to install the newest version once; after that, new commits are detected normally. This can happen if your system was built from a dirty tree or from a commit older than the check can find.
 
@@ -187,6 +201,8 @@ flake-updater watch --json              Stream status changes as JSON (survives 
 flake-updater invoke <action>           Trigger any action
 flake-updater check                     Check for updates (same as invoke check)
 flake-updater update                    Start an update (same as invoke update)
+flake-updater test                      Test local changes (same as invoke test)
+flake-updater switch                    Switch to local changes (same as invoke switch)
 flake-updater show                      Open the popup (same as invoke show)
 flake-updater setup [--configuration NAME] [--] [PATH]  Set up the folder
 flake-updater update [--clean N]        Update with cleanup, keeping N generations
@@ -201,11 +217,26 @@ The daemon starts at login for all configured users. You can also start it with 
 
 Nothing is lost. If an update was offered and you restart or log out before it was installed, the popup comes back at the next check after you log in again, usually within a minute or two. If a download or build was running, nothing was switched yet. The update is offered again, and Nix reuses what is already built.
 
-If you chose "Later", the popup stays away until that time is over, also across a restart. Systems that wipe the root at boot must keep `~/.local/state/flake-updater` to remember Later and the folder choice, otherwise they are forgotten and the folder is asked for again.
+If you chose "Later", the popup stays away until that time is over, also across a restart, unless the state directory was wiped in between (see [First start](#first-start)).
 
 ### First daemon start (after the first switch)
 
 After you rebuild and switch to a system with the updater enabled, the daemon does not start until the next login. You can start it at once with `flake-updater status`, or wait for the next login. The setup popup appears if no folder is configured yet, unless you set options.
+
+## Test and switch to local changes
+
+The same uncommitted changes and unpushed commits that block a remote update can be tested and installed directly, on any branch or detached HEAD. The popup offers "Test changes" and "Switch to changes" whenever your checkout has such local work. They use the checkout exactly as it is, like `nixos-rebuild switch --flake .`. New files that are not tracked by git are left out and mentioned; run `git add` on them first. Neither action writes `flake.lock` or otherwise changes your checkout.
+
+"Test changes" runs `nix flake check` and, if that passes, a full system build without activating it. Nothing is installed, and it stops at the first failure. "Switch to changes" builds the working tree and activates it through the same helper as a normal update; it is always allowed, even without a passing test, and shows a warning instead of a confirmation dialog when the changes were not tested.
+
+From the command line:
+
+```sh
+flake-updater test     # Test local changes
+flake-updater switch   # Switch to local changes
+```
+
+A "Flake Updater" entry in your application launcher runs `flake-updater show`, whatever your `settings.ui` is set to. On Hyprland, the panel is always centered on the screen; there is no position option.
 
 ## Clean-up
 

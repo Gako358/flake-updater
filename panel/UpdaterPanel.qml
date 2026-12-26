@@ -18,17 +18,13 @@ PanelWindow {
 
     visible: root.opened && !root.awaitingPassword
     color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
 
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "flake-updater"
     WlrLayershell.keyboardFocus: (root.visible && ((status !== null && status.focus === true) || root.localFocus))
         ? WlrKeyboardFocus.OnDemand
         : WlrKeyboardFocus.None
-
-    anchors.top: true
-    anchors.right: true
-    margins.top: theme.spacingLarge
-    margins.right: theme.spacingLarge
 
     implicitWidth: card.width
     implicitHeight: card.implicitHeight

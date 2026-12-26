@@ -17,6 +17,15 @@ pub struct Target {
     pub commits_total: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    #[default]
+    Update,
+    Test,
+    Switch,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Operation {
     pub id: String,
@@ -26,6 +35,10 @@ pub struct Operation {
     /// The last activation whose report had `profile_changed`, which is the one the roll back record belongs to.
     #[serde(default)]
     pub recorded_id: Option<String>,
+    #[serde(default)]
+    pub kind: OperationKind,
+    #[serde(default)]
+    pub tree: Option<String>,
     pub target: Target,
     pub old_revision: Option<String>,
     pub toplevel: Option<String>,
@@ -40,6 +53,8 @@ pub struct Operation {
 pub struct ActivationRecord {
     pub toplevel: String,
     pub revision: String,
+    #[serde(default)]
+    pub tree: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +98,23 @@ pub enum SetupError {
     Invalid(String),
 }
 
+/// The checkout's work that is not on the remote. `tree` identifies the content of the tracked files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalChanges {
+    pub head: String,
+    pub tree: String,
+    pub changed: u32,
+    pub unpushed: u32,
+    pub untracked: u32,
+}
+
+/// `tree` is `None` when the files changed during the build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSource {
+    pub revision: String,
+    pub tree: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -109,6 +141,10 @@ pub struct State {
     pub last_check_error: Option<String>,
     pub next_check: i64,
     pub snoozed_until: Option<i64>,
+    /// Persisted tree that passed the test.
+    pub tested: Option<String>,
+    #[serde(skip)]
+    pub local: Option<LocalChanges>,
     #[serde(skip)]
     pub checking: bool,
     #[serde(skip)]
@@ -143,6 +179,8 @@ pub struct BuildOutcome {
     pub previous_toplevel: String,
     pub downloaded_bytes: u64,
     pub closure: Option<ClosureDiff>,
+    #[serde(default)]
+    pub local: Option<LocalSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +227,7 @@ pub enum Event {
         configuration: String,
     },
     SetupChecked(Result<SetupOutcome, SetupError>),
+    LocalInspected(Option<LocalChanges>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -201,6 +240,10 @@ pub enum Effect {
     },
     Build {
         target: String,
+    },
+    InspectLocal,
+    BuildLocal {
+        test: bool,
     },
     CancelBuild,
     Activate {
@@ -302,6 +345,8 @@ mod tests {
             id: "0123456789abcdef0123456789abcdef".to_string(),
             roll_back_id: None,
             recorded_id: None,
+            kind: OperationKind::Update,
+            tree: None,
             target: Target {
                 revision: "deadbeef".to_string(),
                 commits: Vec::new(),
@@ -314,6 +359,41 @@ mod tests {
             roll_back_available: false,
             rolled_back: false,
         }
+    }
+
+    #[test]
+    fn old_state_loads_without_the_local_fields() {
+        let json = r#"{
+            "operation":{
+                "id":"0123456789abcdef0123456789abcdef",
+                "target":{"revision":"deadbeef","commits":[],"commits_total":0},
+                "old_revision":null,"toplevel":null,"previous_toplevel":null,"summary":null,
+                "roll_back_available":false,"rolled_back":false
+            },
+            "activations":[{"toplevel":"/nix/store/abc","revision":"deadbeef"}]
+        }"#;
+        let state: State = serde_json::from_str(json).unwrap();
+        let operation = state.operation.unwrap();
+        assert_eq!(operation.kind, OperationKind::Update);
+        assert_eq!(operation.tree, None);
+        assert_eq!(state.activations[0].tree, None);
+        assert_eq!(state.tested, None);
+    }
+
+    #[test]
+    fn a_running_test_is_saved_with_a_phase_older_daemons_know() {
+        let mut test_operation = operation();
+        test_operation.kind = OperationKind::Test;
+        let state = State {
+            phase: Phase::Building,
+            operation: Some(test_operation),
+            ..State::default()
+        };
+
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("\"phase\":\"building\""));
+        let read_back: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(read_back.operation.unwrap().kind, OperationKind::Test);
     }
 
     #[test]

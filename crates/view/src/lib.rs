@@ -2,7 +2,7 @@ mod text;
 
 pub use text::NO_AGENT_REFUSAL;
 
-use flake_updater_contracts::state::{SetupState, State, StatusInfo};
+use flake_updater_contracts::state::{OperationKind, SetupState, State, StatusInfo};
 use flake_updater_contracts::status::{
     Action, Button, ButtonStyle, Cleanup, CleanupChoice, FailureStage, Phase, Relation,
     STATUS_SCHEMA, Setup, SetupChoice, SetupInput, Status, View,
@@ -11,6 +11,7 @@ use flake_updater_contracts::status::{
 pub fn status(state: &State, info: &StatusInfo) -> Status {
     let cleanup = build_cleanup(state, info);
     let (view, setup) = match state.phase {
+        Phase::Setup if info.preset => (preset_view(state), None),
         Phase::Setup => {
             let (view, setup) = setup_view_and_data(state, info);
             (view, Some(setup))
@@ -87,6 +88,25 @@ fn later_buttons() -> Vec<Button> {
     ]
 }
 
+fn append_local_changes(view: &mut View, state: &State) {
+    let Some(local) = &state.local else {
+        return;
+    };
+    view.details.push(text::local_changes_detail(local));
+    if local.untracked > 0 {
+        view.details.push(text::untracked_detail(local.untracked));
+    }
+    let passed = state.tested.as_deref() == Some(local.tree.as_str());
+    view.details.push(text::tested_detail(passed).to_string());
+    view.buttons
+        .push(button(Action::Test, "Test changes", ButtonStyle::Normal));
+    view.buttons.push(button(
+        Action::Switch,
+        "Switch to changes",
+        ButtonStyle::Normal,
+    ));
+}
+
 fn follows_detail(state: &State) -> String {
     let selection = state.selection.as_ref();
     let branch = selection.map(|s| s.branch.as_str()).unwrap_or("");
@@ -141,6 +161,7 @@ fn idle_view(state: &State, info: &StatusInfo) -> View {
     if let Some(result) = &state.last_cleanup {
         view.details.push(text::last_cleanup_detail(result));
     }
+    append_local_changes(&mut view, state);
     view
 }
 
@@ -222,13 +243,15 @@ fn blocked_view(state: &State) -> View {
         .unwrap_or_default();
     let mut buttons = vec![button(Action::Check, "Check again", ButtonStyle::Primary)];
     buttons.extend(later_buttons());
-    View {
+    let mut view = View {
         title: "Update is waiting for your checkout".to_string(),
         message,
         details: vec![],
         progress: None,
         buttons,
-    }
+    };
+    append_local_changes(&mut view, state);
+    view
 }
 
 fn available_view(state: &State, cleanup: &Option<Cleanup>) -> View {
@@ -263,13 +286,15 @@ fn available_view(state: &State, cleanup: &Option<Cleanup>) -> View {
     }
     let mut buttons = vec![button(Action::Update, "Update now", ButtonStyle::Primary)];
     buttons.extend(later_buttons());
-    View {
+    let mut view = View {
         title: "System update available".to_string(),
         message,
         details,
         progress: None,
         buttons,
-    }
+    };
+    append_local_changes(&mut view, state);
+    view
 }
 
 fn cleaning_view(state: &State) -> View {
@@ -292,20 +317,33 @@ fn cleaning_view(state: &State) -> View {
     }
 }
 
+fn operation_kind(state: &State) -> OperationKind {
+    state
+        .operation
+        .as_ref()
+        .map(|operation| operation.kind)
+        .unwrap_or_default()
+}
+
 fn updating_view(state: &State, building: bool) -> View {
     let step = state
         .progress
         .as_ref()
         .map(|progress| progress.text.clone())
         .unwrap_or_default();
-    let message = format!("{step} You can close this window. The update continues.");
+    let (title, continues) = match operation_kind(state) {
+        OperationKind::Test => ("Testing your changes", "test"),
+        OperationKind::Switch => ("Switching to your changes", "switch"),
+        OperationKind::Update => ("Updating", "update"),
+    };
+    let message = format!("{step} You can close this window. The {continues} continues.");
     let buttons = if building {
         vec![button(Action::Cancel, "Cancel", ButtonStyle::Normal)]
     } else {
         vec![]
     };
     View {
-        title: "Updating".to_string(),
+        title: title.to_string(),
         message,
         details: vec![],
         progress: state.progress.clone(),
@@ -319,8 +357,13 @@ fn activating_view(state: &State) -> View {
     } else {
         "Switching to the new system"
     };
+    let title = if operation_kind(state) == OperationKind::Switch {
+        "Switching to your changes"
+    } else {
+        "Updating"
+    };
     View {
-        title: "Updating".to_string(),
+        title: title.to_string(),
         message: message.to_string(),
         details: vec![],
         progress: None,
@@ -344,24 +387,60 @@ fn done_view(state: &State) -> View {
         .as_ref()
         .map(|operation| operation.rolled_back)
         .unwrap_or(false);
+    let is_switch = operation_kind(state) == OperationKind::Switch;
+
     if rolled_back {
+        let message = if is_switch {
+            "Your local changes are no longer installed.".to_string()
+        } else {
+            "This update will not be offered again.".to_string()
+        };
         return View {
             title: "Previous system restored".to_string(),
-            message: "This update will not be offered again.".to_string(),
+            message,
             details: vec![],
             progress: None,
             buttons: vec![button(Action::Close, "Close", ButtonStyle::Normal)],
         };
     }
 
+    if operation_kind(state) == OperationKind::Test {
+        let mut details = Vec::new();
+        if let Some(local) = &state.local
+            && Some(local.tree.as_str()) != state.tested.as_deref()
+        {
+            details.push(text::tested_detail(false).to_string());
+        }
+        return View {
+            title: "Test passed".to_string(),
+            message: "The checks passed and the system was built. Nothing was installed."
+                .to_string(),
+            details,
+            progress: None,
+            buttons: vec![
+                button(Action::Switch, "Switch to changes", ButtonStyle::Primary),
+                button(Action::Close, "Close", ButtonStyle::Normal),
+            ],
+        };
+    }
+
     if state.restart_required {
         let message = if state.pending_boot.is_some() {
-            "This update takes effect after a restart.".to_string()
+            if is_switch {
+                "The changes take effect after a restart.".to_string()
+            } else {
+                "This update takes effect after a restart.".to_string()
+            }
         } else {
             "The new kernel is used after a restart.".to_string()
         };
+        let title = if is_switch {
+            "Restart to finish the switch"
+        } else {
+            "Restart to finish the update"
+        };
         return View {
-            title: "Restart to finish the update".to_string(),
+            title: title.to_string(),
             message,
             details: vec![],
             progress: None,
@@ -383,6 +462,8 @@ fn done_view(state: &State) -> View {
             "Installed, but {failed_units} {} failed.",
             text::plural_word(failed_units, "service")
         )
+    } else if is_switch {
+        "The system now runs your local changes.".to_string()
     } else {
         "Everything is up to date.".to_string()
     };
@@ -390,8 +471,13 @@ fn done_view(state: &State) -> View {
     if failed_units > 0 {
         buttons.push(button(Action::RollBack, "Roll back", ButtonStyle::Normal));
     }
+    let title = if is_switch {
+        "Changes installed"
+    } else {
+        "Update installed"
+    };
     View {
-        title: "Update installed".to_string(),
+        title: title.to_string(),
         message,
         details: vec![],
         progress: None,
@@ -400,9 +486,15 @@ fn done_view(state: &State) -> View {
 }
 
 fn failed_view(state: &State) -> View {
+    let title = match operation_kind(state) {
+        OperationKind::Test => "Test failed",
+        OperationKind::Switch => "Switch failed",
+        OperationKind::Update => "Update failed",
+    };
+
     let Some(failure) = state.failure.as_ref() else {
         return View {
-            title: "Update failed".to_string(),
+            title: title.to_string(),
             message: String::new(),
             details: vec![],
             progress: None,
@@ -484,7 +576,7 @@ fn failed_view(state: &State) -> View {
     }
     buttons.push(button(Action::Close, "Close", ButtonStyle::Normal));
     View {
-        title: "Update failed".to_string(),
+        title: title.to_string(),
         message,
         details: vec![],
         progress: None,
@@ -529,11 +621,7 @@ fn setup_view_and_data(state: &State, info: &StatusInfo) -> (View, Setup) {
     let (choices, input) = folder_or_config_choices(setup);
 
     if let Some(error) = &setup.error {
-        let mut buttons = Vec::new();
-        if info.preset {
-            buttons.push(button(Action::Check, "Check again", ButtonStyle::Normal));
-        }
-        buttons.push(button(Action::Hide, "Not now", ButtonStyle::Normal));
+        let buttons = vec![button(Action::Hide, "Not now", ButtonStyle::Normal)];
         let view = View {
             title,
             message: error.clone(),
@@ -552,15 +640,10 @@ fn setup_view_and_data(state: &State, info: &StatusInfo) -> (View, Setup) {
     }
 
     if !setup.configurations.is_empty() {
-        let mut buttons = Vec::new();
-        if !info.preset {
-            buttons.push(button(
-                Action::Setup,
-                "Choose another folder",
-                ButtonStyle::Normal,
-            ));
-        }
-        buttons.push(button(Action::Hide, "Not now", ButtonStyle::Normal));
+        let buttons = vec![
+            button(Action::Setup, "Choose another folder", ButtonStyle::Normal),
+            button(Action::Hide, "Not now", ButtonStyle::Normal),
+        ];
         let view = View {
             title,
             message: text::pick_configuration_message(&info.name),
@@ -626,6 +709,40 @@ fn setup_view_and_data(state: &State, info: &StatusInfo) -> (View, Setup) {
             busy: false,
         },
     )
+}
+
+fn preset_view(state: &State) -> View {
+    if state.setup.busy {
+        return View {
+            title: "Starting".to_string(),
+            message: "Reading your configuration.".to_string(),
+            details: vec![],
+            progress: None,
+            buttons: vec![button(Action::Hide, "Close", ButtonStyle::Normal)],
+        };
+    }
+    if let Some(error) = &state.setup.error {
+        return View {
+            title: "Could not read your configuration".to_string(),
+            message: error.clone(),
+            details: vec![],
+            progress: None,
+            buttons: vec![
+                button(Action::Check, "Check again", ButtonStyle::Primary),
+                button(Action::Hide, "Close", ButtonStyle::Normal),
+            ],
+        };
+    }
+    View {
+        title: "Could not check for updates".to_string(),
+        message: state.last_check_error.clone().unwrap_or_default(),
+        details: vec![],
+        progress: None,
+        buttons: vec![
+            button(Action::Check, "Check again", ButtonStyle::Primary),
+            button(Action::Hide, "Close", ButtonStyle::Normal),
+        ],
+    }
 }
 
 fn build_cleanup(state: &State, info: &StatusInfo) -> Option<Cleanup> {

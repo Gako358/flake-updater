@@ -179,14 +179,17 @@ pub struct Summary {
     pub cleanup: Option<CleanupResult>,
 }
 
-/// Strings: check setup update later-1h later-4h later-tomorrow cancel retry roll-back restart
-/// show hide close clean-<N> update-clean-<N> skip-clean. N is 2 to 99 without leading zeros.
+/// Strings: check setup update test switch later-1h later-4h later-tomorrow cancel retry
+/// roll-back restart show hide close clean-<N> update-clean-<N> skip-clean. N is 2 to 99 without
+/// leading zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Action {
     Check,
     Setup,
     Update,
+    Test,
+    Switch,
     Later1h,
     Later4h,
     LaterTomorrow,
@@ -208,6 +211,8 @@ impl std::fmt::Display for Action {
             Action::Check => f.write_str("check"),
             Action::Setup => f.write_str("setup"),
             Action::Update => f.write_str("update"),
+            Action::Test => f.write_str("test"),
+            Action::Switch => f.write_str("switch"),
             Action::Later1h => f.write_str("later-1h"),
             Action::Later4h => f.write_str("later-4h"),
             Action::LaterTomorrow => f.write_str("later-tomorrow"),
@@ -244,6 +249,8 @@ impl std::str::FromStr for Action {
             "check" => Ok(Action::Check),
             "setup" => Ok(Action::Setup),
             "update" => Ok(Action::Update),
+            "test" => Ok(Action::Test),
+            "switch" => Ok(Action::Switch),
             "later-1h" => Ok(Action::Later1h),
             "later-4h" => Ok(Action::Later4h),
             "later-tomorrow" => Ok(Action::LaterTomorrow),
@@ -346,6 +353,8 @@ mod tests {
             Action::Check,
             Action::Setup,
             Action::Update,
+            Action::Test,
+            Action::Switch,
             Action::Later1h,
             Action::Later4h,
             Action::LaterTomorrow,

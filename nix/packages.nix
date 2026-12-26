@@ -40,6 +40,10 @@ _: {
             $out/share/dbus-1/services/io.github.gako358.FlakeUpdater1.service
           install -Dm644 ${../data/io.github.gako358.FlakeUpdater.policy} \
             $out/share/polkit-1/actions/io.github.gako358.FlakeUpdater.policy
+          install -Dm644 ${../data/io.github.gako358.FlakeUpdater.desktop} \
+            $out/share/applications/io.github.gako358.FlakeUpdater.desktop
+          install -Dm644 ${../data/io.github.gako358.FlakeUpdater.svg} \
+            $out/share/icons/hicolor/scalable/apps/io.github.gako358.FlakeUpdater.svg
         '';
         meta.mainProgram = "flake-updater";
       };
@@ -63,10 +67,6 @@ _: {
         ];
         doCheck = false;
         postInstall = ''
-          install -Dm644 ${../data/io.github.gako358.FlakeUpdater.desktop} \
-            $out/share/applications/io.github.gako358.FlakeUpdater.desktop
-          install -Dm644 ${../data/io.github.gako358.FlakeUpdater.svg} \
-            $out/share/icons/hicolor/scalable/apps/io.github.gako358.FlakeUpdater.svg
           mkdir -p $out/share/dbus-1/services
           substitute ${../data/io.github.gako358.FlakeUpdater.service.in} \
             $out/share/dbus-1/services/io.github.gako358.FlakeUpdater.service \

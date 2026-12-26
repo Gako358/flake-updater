@@ -5,6 +5,32 @@ use flake_updater_contracts::status::{
     PackageChange, Phase, Setup, SetupChoice, Status, Summary,
 };
 
+fn is_local(action: &ButtonAction) -> bool {
+    matches!(action, ButtonAction::Daemon(Action::Test | Action::Switch))
+}
+
+/// Splits `Test changes`/`Switch to changes` into their own row, so the window
+/// can show them separately from the other buttons. In `Done` they stay with
+/// the rest, since the local buttons there belong to the finished operation
+/// (e.g. `Switch to changes` after a passed test) rather than a second row.
+pub fn split_local(
+    buttons: Vec<DisplayButton>,
+    phase: Phase,
+) -> (Vec<DisplayButton>, Vec<DisplayButton>) {
+    if phase == Phase::Done {
+        return (Vec::new(), buttons);
+    }
+    let mut local = Vec::new();
+    let mut rest = Vec::new();
+    for button in buttons {
+        match &button {
+            DisplayButton::Single(action) if is_local(&action.action) => local.push(button),
+            _ => rest.push(button),
+        }
+    }
+    (local, rest)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CleanupSelection {
     pub checked: bool,
@@ -458,6 +484,23 @@ mod tests {
                 .iter()
                 .all(|item| matches!(item, DisplayButton::Single(_)))
         );
+    }
+
+    #[test]
+    fn local_buttons_get_their_own_row_except_when_done() {
+        let buttons = vec![
+            button(Action::Retry, "Check again"),
+            button(Action::Test, "Test changes"),
+            button(Action::Switch, "Switch to changes"),
+        ];
+        let grouped = build_buttons(&buttons, Phase::Available, false);
+        let (local, rest) = split_local(grouped.clone(), Phase::Available);
+        assert_eq!(local.len(), 2);
+        assert_eq!(rest.len(), 1);
+
+        let (local_done, rest_done) = split_local(grouped, Phase::Done);
+        assert!(local_done.is_empty());
+        assert_eq!(rest_done.len(), 3);
     }
 
     #[test]

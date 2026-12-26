@@ -10,7 +10,7 @@ mod closure;
 mod progress;
 mod system;
 
-pub use build::{CancelToken, build, installable};
+pub use build::{CancelToken, build, check, installable};
 pub use closure::closure_diff;
 pub use system::{
     SystemPaths, built_at, configurations, generations, in_closure, out_path, restart_required,

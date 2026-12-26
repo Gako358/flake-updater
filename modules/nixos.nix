@@ -70,7 +70,7 @@ in
       configuration = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "The NixOS configuration name. Defaults to the host name, or the choice made during setup.";
+        description = "The NixOS configuration name. Needed only when it differs from the host name; a wrong name shows up as a build error. Defaults to the host name, or the choice made during setup.";
       };
 
       remote = lib.mkOption {
@@ -82,7 +82,7 @@ in
       checkout = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "The checkout path. Defaults to the one found and confirmed during setup.";
+        description = "The checkout path. Setting it together with `enable` is a complete setup: no question is asked, and the daemon is ready without fetching or evaluating the flake. Defaults to the one found and confirmed during setup.";
       };
 
       flakeDir = lib.mkOption {
@@ -94,7 +94,7 @@ in
       branch = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "The branch to track. Defaults to the one derived during setup.";
+        description = "The branch to track. Needed only when you do not want to follow the remote's default branch. Defaults to the one derived during setup.";
       };
 
       intervalMinutes = lib.mkOption {

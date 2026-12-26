@@ -5,7 +5,8 @@ use flake_updater_contracts::config::{Selection, TargetKind, Ui};
 use flake_updater_contracts::generations::{Generation, GenerationSet};
 use flake_updater_contracts::state::{
     ActivationRecord, BuildFailure, BuildOutcome, CheckReport, CleanupRun, Context, Effect, Event,
-    Fullscreen, Operation, PendingBoot, SetupError, SetupOutcome, SetupState, State, Target,
+    Fullscreen, LocalChanges, LocalSource, Operation, OperationKind, PendingBoot, SetupError,
+    SetupOutcome, SetupState, State, Target,
 };
 use flake_updater_contracts::status::{
     Action, Blocker, CleanupResult, Failure, FailureStage, Phase, Popup, Progress, Relation,
@@ -58,6 +59,8 @@ fn operation() -> Operation {
         id: "op-1".to_string(),
         roll_back_id: None,
         recorded_id: None,
+        kind: OperationKind::Update,
+        tree: None,
         target: target(),
         old_revision: Some("old-rev".to_string()),
         toplevel: None,
@@ -84,6 +87,28 @@ fn activation_report(outcome: ActivationOutcome, profile_changed: bool) -> Activ
         log: Vec::new(),
         removed: 0,
         freed: None,
+    }
+}
+
+fn local_changes() -> LocalChanges {
+    LocalChanges {
+        head: "local-head".to_string(),
+        tree: "tree-1".to_string(),
+        changed: 1,
+        unpushed: 0,
+        untracked: 0,
+    }
+}
+
+/// A checkout-backed state with local changes, otherwise like `base_state`.
+fn local_state() -> State {
+    State {
+        selection: Some(Selection {
+            checkout: Some(std::path::PathBuf::from("/etc/nixos")),
+            ..selection()
+        }),
+        local: Some(local_changes()),
+        ..base_state()
     }
 }
 
@@ -452,6 +477,7 @@ fn build_finished_same_toplevel_goes_done_without_activation() {
         previous_toplevel: "/nix/store/same".to_string(),
         downloaded_bytes: 0,
         closure: None,
+        local: None,
     };
     let effects = step(&mut state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
     assert_eq!(state.phase, Phase::Done);
@@ -471,6 +497,7 @@ fn build_finished_new_toplevel_goes_activating() {
         previous_toplevel: "/nix/store/old".to_string(),
         downloaded_bytes: 10,
         closure: None,
+        local: None,
     };
     let effects = step(&mut state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
     assert_eq!(state.phase, Phase::Activating);
@@ -692,7 +719,7 @@ fn activation_report_missing_with_matching_toplevel_goes_done() {
     )
     .unwrap();
     assert_eq!(state.phase, Phase::Done);
-    // Row 20 lists no RemoveOutLink/RestartDaemon, unlike a normal success.
+    // A matching toplevel means nothing was activated, unlike a normal success.
     assert!(!effects.contains(&Effect::RemoveOutLink));
     assert!(!effects.contains(&Effect::RestartDaemon));
 }
@@ -2239,6 +2266,109 @@ fn check_resends_notify_when_still_behind_and_already_notified() {
 }
 
 #[test]
+fn test_and_switch_notifications_have_exact_text() {
+    fn notify_text_for(mut state: State) -> (String, String) {
+        state.popup = Popup::Held;
+        state.notified = false;
+        let effects = step(&mut state, Event::Fullscreen(Fullscreen::Unknown), &ctx()).unwrap();
+        let Some(Effect::Notify { title, body }) = effects.into_iter().next() else {
+            panic!("expected a Notify effect");
+        };
+        (title, body)
+    }
+
+    let mut test_passed = local_state();
+    test_passed.phase = Phase::Done;
+    test_passed.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    assert_eq!(
+        notify_text_for(test_passed),
+        (
+            "Test passed".to_string(),
+            "Your local changes can be installed.".to_string()
+        )
+    );
+
+    let mut test_failed = local_state();
+    test_failed.phase = Phase::Failed;
+    test_failed.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    assert_eq!(
+        notify_text_for(test_failed),
+        (
+            "Test failed".to_string(),
+            "The test of your local changes failed.".to_string()
+        )
+    );
+
+    let mut switch_done = local_state();
+    switch_done.phase = Phase::Done;
+    switch_done.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    assert_eq!(
+        notify_text_for(switch_done),
+        (
+            "Changes installed".to_string(),
+            "The system now runs your local changes.".to_string()
+        )
+    );
+
+    let mut switch_failed = local_state();
+    switch_failed.phase = Phase::Failed;
+    switch_failed.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    assert_eq!(
+        notify_text_for(switch_failed),
+        (
+            "Switch failed".to_string(),
+            "Switching to your local changes failed.".to_string()
+        )
+    );
+
+    let mut switch_rolled_back = local_state();
+    switch_rolled_back.phase = Phase::Done;
+    switch_rolled_back.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        rolled_back: true,
+        ..operation()
+    });
+    assert_eq!(
+        notify_text_for(switch_rolled_back),
+        (
+            "Previous system restored".to_string(),
+            "Your local changes are no longer installed.".to_string()
+        )
+    );
+
+    let mut switch_pending_boot = local_state();
+    switch_pending_boot.phase = Phase::Done;
+    switch_pending_boot.restart_required = true;
+    switch_pending_boot.pending_boot = Some(PendingBoot {
+        boot_id: "boot-1".to_string(),
+        revision: "local-head".to_string(),
+    });
+    switch_pending_boot.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    assert_eq!(
+        notify_text_for(switch_pending_boot),
+        (
+            "Restart to finish the switch".to_string(),
+            "The changes take effect after a restart.".to_string()
+        )
+    );
+}
+
+#[test]
 fn notification_clicked_acts_like_show() {
     let mut state = base_state();
     state.phase = Phase::Available;
@@ -2303,6 +2433,7 @@ fn record_activation_record_from_a_check_report() {
     let record = ActivationRecord {
         toplevel: "/nix/store/found".to_string(),
         revision: "found-rev".to_string(),
+        tree: None,
     };
     let report = CheckReport {
         running: flake_updater_contracts::status::RunningSystem {
@@ -2556,4 +2687,575 @@ fn cleaning_without_then_update_up_to_date_goes_idle_despite_a_stale_blocker() {
     });
     let _ = step(&mut state, Event::CleanupNotNeeded, &ctx()).unwrap();
     assert_eq!(state.phase, Phase::Idle);
+}
+
+// --- Local test and switch -------------------------------------------------
+
+#[test]
+fn test_action_starts_a_local_build() {
+    let mut state = local_state();
+    state.phase = Phase::Available;
+    let effects = step(&mut state, Event::Invoke(Action::Test), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Building);
+    assert_eq!(effects, vec![Effect::BuildLocal { test: true }]);
+    let operation = state.operation.as_ref().unwrap();
+    assert_eq!(operation.kind, OperationKind::Test);
+    assert_eq!(operation.target.revision, "local-head");
+    assert_eq!(operation.target.commits, Vec::new());
+    assert_eq!(operation.target.commits_total, 0);
+    assert!(!state.cancelling);
+}
+
+#[test]
+fn local_actions_need_a_checkout() {
+    let mut state = base_state();
+    state.phase = Phase::Available;
+    state.local = Some(local_changes());
+    assert_eq!(
+        step(&mut state, Event::Invoke(Action::Test), &ctx()),
+        Err(InvalidAction(Action::Test))
+    );
+    assert_eq!(
+        step(&mut state, Event::Invoke(Action::Switch), &ctx()),
+        Err(InvalidAction(Action::Switch))
+    );
+}
+
+#[test]
+fn switch_is_allowed_after_a_passed_or_failed_test() {
+    let mut done = local_state();
+    done.phase = Phase::Done;
+    done.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    assert!(step(&mut done, Event::Invoke(Action::Switch), &ctx()).is_ok());
+
+    let mut failed = local_state();
+    failed.phase = Phase::Failed;
+    failed.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    failed.failure = Some(Failure {
+        stage: FailureStage::Build,
+        message: "e".to_string(),
+        log: Vec::new(),
+    });
+    assert!(step(&mut failed, Event::Invoke(Action::Switch), &ctx()).is_ok());
+
+    // An update's Done/Failed does not allow it.
+    let mut update_done = local_state();
+    update_done.phase = Phase::Done;
+    update_done.operation = Some(operation());
+    assert_eq!(
+        step(&mut update_done, Event::Invoke(Action::Switch), &ctx()),
+        Err(InvalidAction(Action::Switch))
+    );
+}
+
+#[test]
+fn a_passed_test_is_remembered_and_activates_nothing() {
+    let mut state = local_state();
+    state.phase = Phase::Building;
+    state.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    let outcome = BuildOutcome {
+        toplevel: "/nix/store/test".to_string(),
+        previous_toplevel: "/nix/store/current".to_string(),
+        downloaded_bytes: 0,
+        closure: None,
+        local: Some(LocalSource {
+            revision: "local-head".to_string(),
+            tree: Some("tree-1".to_string()),
+        }),
+    };
+    let effects = step(&mut state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Done);
+    assert_eq!(state.tested, Some("tree-1".to_string()));
+    assert_eq!(state.activations, Vec::new());
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Activate { .. })));
+    assert!(!effects.contains(&Effect::RemoveOutLink));
+    assert!(!effects.contains(&Effect::RestartDaemon));
+}
+
+#[test]
+fn a_test_without_a_tree_fails() {
+    let mut state = local_state();
+    state.phase = Phase::Building;
+    state.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    let outcome = BuildOutcome {
+        toplevel: "/nix/store/test".to_string(),
+        previous_toplevel: "/nix/store/current".to_string(),
+        downloaded_bytes: 0,
+        closure: None,
+        local: Some(LocalSource {
+            revision: "local-head".to_string(),
+            tree: None,
+        }),
+    };
+    let _ = step(&mut state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Failed);
+    assert_eq!(state.tested, None);
+    assert_eq!(
+        state.failure.as_ref().unwrap().message,
+        "The files changed during the test."
+    );
+}
+
+#[test]
+fn a_failed_test_forgets_an_earlier_pass() {
+    let mut state = local_state();
+    state.tested = Some("old-tree".to_string());
+    state.phase = Phase::Building;
+    state.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    let _ = step(
+        &mut state,
+        Event::BuildFinished(Err(BuildFailure::Failed {
+            message: "e".to_string(),
+            log: Vec::new(),
+        })),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(state.phase, Phase::Failed);
+    assert_eq!(state.tested, None);
+}
+
+#[test]
+fn a_cancelled_local_build_returns_to_the_resting_phase() {
+    let mut idle = local_state();
+    idle.phase = Phase::Building;
+    idle.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    idle.cancelling = true;
+    let _ = step(
+        &mut idle,
+        Event::BuildFinished(Err(BuildFailure::Cancelled)),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(idle.phase, Phase::Idle);
+    assert_eq!(idle.operation, None);
+    assert!(!idle.cancelling);
+
+    let mut available = local_state();
+    available.phase = Phase::Building;
+    available.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    available.cancelling = true;
+    available.relation = Relation::Behind;
+    available.target = Some(target());
+    let _ = step(
+        &mut available,
+        Event::BuildFinished(Err(BuildFailure::Cancelled)),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(available.phase, Phase::Available);
+
+    let mut blocked = local_state();
+    blocked.phase = Phase::Building;
+    blocked.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    blocked.cancelling = true;
+    blocked.relation = Relation::Behind;
+    blocked.target = Some(target());
+    blocked.blocker = Some(Blocker::UnpushedCommits { count: 1 });
+    let _ = step(
+        &mut blocked,
+        Event::BuildFinished(Err(BuildFailure::Cancelled)),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(blocked.phase, Phase::Blocked);
+}
+
+#[test]
+fn a_build_that_ends_while_cancelling_is_cancelled() {
+    let mut state = local_state();
+    state.phase = Phase::Building;
+    state.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    state.cancelling = true;
+    let outcome = BuildOutcome {
+        toplevel: "/nix/store/new".to_string(),
+        previous_toplevel: "/nix/store/old".to_string(),
+        downloaded_bytes: 1,
+        closure: None,
+        local: Some(LocalSource {
+            revision: "local-head".to_string(),
+            tree: Some("tree-1".to_string()),
+        }),
+    };
+    let effects = step(&mut state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Idle);
+    assert_eq!(state.operation, None);
+    assert!(!state.cancelling);
+    assert_eq!(effects, Vec::<Effect>::new());
+
+    // Applies to updates too.
+    let mut update_state = base_state();
+    update_state.phase = Phase::Building;
+    update_state.operation = Some(operation());
+    update_state.cancelling = true;
+    let outcome = BuildOutcome {
+        toplevel: "/nix/store/new".to_string(),
+        previous_toplevel: "/nix/store/old".to_string(),
+        downloaded_bytes: 1,
+        closure: None,
+        local: None,
+    };
+    let _ = step(&mut update_state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
+    assert_eq!(update_state.phase, Phase::Available);
+    assert_eq!(update_state.operation, None);
+}
+
+#[test]
+fn retry_repeats_the_local_build() {
+    let mut switch_state = local_state();
+    switch_state.phase = Phase::Failed;
+    switch_state.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    switch_state.failure = Some(Failure {
+        stage: FailureStage::Build,
+        message: "e".to_string(),
+        log: Vec::new(),
+    });
+    let effects = step(&mut switch_state, Event::Invoke(Action::Retry), &ctx()).unwrap();
+    assert_eq!(switch_state.phase, Phase::Building);
+    assert_eq!(effects, vec![Effect::BuildLocal { test: false }]);
+
+    let mut test_state = local_state();
+    test_state.phase = Phase::Failed;
+    test_state.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    test_state.failure = Some(Failure {
+        stage: FailureStage::Build,
+        message: "e".to_string(),
+        log: Vec::new(),
+    });
+    let effects = step(&mut test_state, Event::Invoke(Action::Retry), &ctx()).unwrap();
+    assert_eq!(effects, vec![Effect::BuildLocal { test: true }]);
+}
+
+#[test]
+fn a_local_switch_records_revision_and_tree_and_keeps_the_snooze() {
+    let mut state = local_state();
+    state.phase = Phase::Building;
+    state.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        target: Target {
+            revision: "local-head".to_string(),
+            commits: Vec::new(),
+            commits_total: 0,
+        },
+        ..operation()
+    });
+    state.snoozed_until = Some(50_000);
+    let outcome = BuildOutcome {
+        toplevel: "/nix/store/new".to_string(),
+        previous_toplevel: "/nix/store/old".to_string(),
+        downloaded_bytes: 1,
+        closure: None,
+        local: Some(LocalSource {
+            revision: "actual-rev".to_string(),
+            tree: Some("tree-1".to_string()),
+        }),
+    };
+    let effects = step(&mut state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Activating);
+    assert_eq!(
+        state.operation.as_ref().unwrap().target.revision,
+        "actual-rev"
+    );
+    assert_eq!(
+        state.operation.as_ref().unwrap().tree,
+        Some("tree-1".to_string())
+    );
+    assert_eq!(state.snoozed_until, Some(50_000));
+    assert_eq!(
+        effects,
+        vec![Effect::Activate {
+            operation_id: "op-1".to_string(),
+            toplevel: "/nix/store/new".to_string()
+        }]
+    );
+
+    let report = activation_report(ActivationOutcome::Switched, true);
+    let _ = step(
+        &mut state,
+        Event::ActivationReported {
+            report: Some(report),
+            current_toplevel: "/nix/store/old".to_string(),
+            restart_required: false,
+        },
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(state.phase, Phase::Done);
+    assert_eq!(state.snoozed_until, Some(50_000));
+    assert_eq!(state.activations.last().unwrap().revision, "actual-rev");
+    assert_eq!(
+        state.activations.last().unwrap().tree,
+        Some("tree-1".to_string())
+    );
+}
+
+#[test]
+fn a_switch_without_a_tree_records_an_empty_tree() {
+    let mut state = local_state();
+    state.phase = Phase::Building;
+    state.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        target: Target {
+            revision: "local-head".to_string(),
+            commits: Vec::new(),
+            commits_total: 0,
+        },
+        ..operation()
+    });
+    let outcome = BuildOutcome {
+        toplevel: "/nix/store/same".to_string(),
+        previous_toplevel: "/nix/store/same".to_string(),
+        downloaded_bytes: 0,
+        closure: None,
+        local: Some(LocalSource {
+            revision: "actual-rev".to_string(),
+            tree: None,
+        }),
+    };
+    let _ = step(&mut state, Event::BuildFinished(Ok(outcome)), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Done);
+    assert_eq!(state.activations.last().unwrap().tree, Some(String::new()));
+}
+
+#[test]
+fn rolling_back_a_local_switch_skips_no_revision() {
+    let mut state = local_state();
+    state.phase = Phase::RollingBack;
+    state.operation = Some(Operation {
+        kind: OperationKind::Switch,
+        ..operation()
+    });
+    let _ = step(
+        &mut state,
+        Event::ActivationReported {
+            report: Some(activation_report(ActivationOutcome::Switched, true)),
+            current_toplevel: "/nix/store/old".to_string(),
+            restart_required: false,
+        },
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(state.phase, Phase::Done);
+    assert_eq!(state.skipped_revision, None);
+    assert!(state.operation.as_ref().unwrap().rolled_back);
+}
+
+#[test]
+fn a_restart_during_a_local_build_rests_quietly() {
+    let mut state = local_state();
+    state.phase = Phase::Building;
+    state.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    state.popup = Popup::None;
+    let effects = step(&mut state, Event::Started, &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Idle);
+    assert_eq!(state.operation, None);
+    assert_eq!(state.popup, Popup::None);
+    assert!(!effects.contains(&Effect::ProbeFullscreen));
+}
+
+#[test]
+fn a_failed_test_does_not_nag() {
+    let mut state = local_state();
+    state.phase = Phase::Failed;
+    state.popup = Popup::None;
+    state.next_check = 1;
+    state.operation = Some(Operation {
+        kind: OperationKind::Test,
+        ..operation()
+    });
+    state.failure = Some(Failure {
+        stage: FailureStage::Build,
+        message: "e".to_string(),
+        log: Vec::new(),
+    });
+    let context = ctx();
+    let effects = step(&mut state, Event::Tick, &context).unwrap();
+    assert_eq!(state.phase, Phase::Idle);
+    assert_eq!(state.popup, Popup::None);
+    assert!(effects.contains(&Effect::Check {
+        assume_revision: None
+    }));
+}
+
+#[test]
+fn a_dropped_check_is_repeated() {
+    let mut state = base_state();
+    state.phase = Phase::Building;
+    state.checking = true;
+    let context = ctx();
+    let report = CheckReport {
+        running: flake_updater_contracts::status::RunningSystem {
+            toplevel: "/nix/store/x".to_string(),
+            revision: Some("abc".to_string()),
+            dirty: false,
+        },
+        relation: Relation::UpToDate,
+        target: None,
+        blocker: None,
+        identified: None,
+        searched: None,
+    };
+    let effects = step(&mut state, Event::CheckFinished(Ok(report)), &context).unwrap();
+    assert_eq!(state.phase, Phase::Building);
+    assert!(!state.checking);
+    assert_eq!(state.next_check, context.now);
+    assert_eq!(effects, Vec::<Effect>::new());
+}
+
+#[test]
+fn a_dropped_check_in_a_failed_update_keeps_next_check_and_does_not_reopen_the_popup() {
+    let mut state = base_state();
+    state.phase = Phase::Failed;
+    state.operation = Some(operation());
+    state.failure = Some(Failure {
+        stage: FailureStage::Build,
+        message: "e".to_string(),
+        log: Vec::new(),
+    });
+    state.popup = Popup::None;
+    let context = ctx();
+    state.next_check = context.now + context.interval_seconds;
+    let report = CheckReport {
+        running: flake_updater_contracts::status::RunningSystem {
+            toplevel: "/nix/store/x".to_string(),
+            revision: Some("abc".to_string()),
+            dirty: false,
+        },
+        relation: Relation::UpToDate,
+        target: None,
+        blocker: None,
+        identified: None,
+        searched: None,
+    };
+    let effects = step(&mut state, Event::CheckFinished(Ok(report)), &context).unwrap();
+    assert_eq!(state.phase, Phase::Failed);
+    assert!(!state.checking);
+    assert_eq!(state.next_check, context.now + context.interval_seconds);
+    assert_eq!(effects, Vec::<Effect>::new());
+
+    let effects = step(&mut state, Event::Tick, &context).unwrap();
+    assert_eq!(state.popup, Popup::None);
+    assert_eq!(effects, Vec::<Effect>::new());
+}
+
+#[test]
+fn cleaning_forgets_the_previous_operation() {
+    let mut state = base_state();
+    state.phase = Phase::Available;
+    state.operation = Some(operation());
+    let _ = step(&mut state, Event::Invoke(Action::Clean(5)), &ctx()).unwrap();
+    assert_eq!(state.operation, None);
+}
+
+#[test]
+fn show_and_tick_inspect_the_checkout_only_while_shown() {
+    let mut state = local_state();
+    state.phase = Phase::Available;
+    state.popup = Popup::None;
+    let effects = step(&mut state, Event::Invoke(Action::Show), &ctx()).unwrap();
+    assert!(effects.contains(&Effect::InspectLocal));
+
+    let mut held = local_state();
+    held.phase = Phase::Available;
+    held.popup = Popup::Held;
+    held.next_check = 999_999;
+    let effects = step(&mut held, Event::Tick, &ctx()).unwrap();
+    assert!(!effects.contains(&Effect::InspectLocal));
+
+    let mut shown = local_state();
+    shown.phase = Phase::Available;
+    shown.popup = Popup::Show;
+    shown.next_check = 999_999;
+    let effects = step(&mut shown, Event::Tick, &ctx()).unwrap();
+    assert!(effects.contains(&Effect::InspectLocal));
+}
+
+#[test]
+fn new_setup_forgets_local_state() {
+    let mut state = local_state();
+    state.phase = Phase::Setup;
+    state.tested = Some("tree-1".to_string());
+    let new_selection = Selection {
+        configuration: "other-host".to_string(),
+        ..selection()
+    };
+    let _ = step(
+        &mut state,
+        Event::SetupChecked(Ok(SetupOutcome::Ready(new_selection))),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(state.local, None);
+    assert_eq!(state.tested, None);
+}
+
+#[test]
+fn choose_is_invalid_when_preset_even_without_a_path() {
+    let mut state = base_state();
+    state.phase = Phase::Setup;
+    state.setup.busy = false;
+    let mut context = ctx();
+    context.preset = true;
+    let result = step(
+        &mut state,
+        Event::Choose {
+            path: String::new(),
+            configuration: String::new(),
+        },
+        &context,
+    );
+    assert_eq!(result, Err(InvalidAction(Action::Setup)));
+}
+
+#[test]
+fn a_preset_error_notifies_without_mentioning_a_choice() {
+    let mut state = base_state();
+    state.phase = Phase::Setup;
+    state.setup.error = Some("could not read flake.nix".to_string());
+    state.popup = Popup::Held;
+    let mut context = ctx();
+    context.preset = true;
+    let effects = step(&mut state, Event::Fullscreen(Fullscreen::Unknown), &context).unwrap();
+    assert!(matches!(effects.as_slice(), [Effect::Notify { .. }]));
+    let Effect::Notify { title, body } = &effects[0] else {
+        unreachable!();
+    };
+    assert_eq!(title, "Could not read your configuration");
+    assert!(!body.to_lowercase().contains("choice") && !body.to_lowercase().contains("choose"));
 }

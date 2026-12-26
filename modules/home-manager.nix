@@ -77,7 +77,7 @@ in
       configuration = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "The Home Manager configuration name. Defaults to the host name, or the choice made during setup.";
+        description = "The Home Manager configuration name. Needed only when it differs from both `user@host` and `user`; setting it also lets the daemon start without fetching or evaluating the flake. Defaults to `user@host`, falling back to `user`, or the choice made during setup.";
       };
 
       remote = lib.mkOption {
@@ -89,7 +89,7 @@ in
       checkout = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "The checkout path. Defaults to the one found and confirmed during setup.";
+        description = "The checkout path. Setting it together with `enable` skips the interactive setup question. Defaults to the one found and confirmed during setup.";
       };
 
       flakeDir = lib.mkOption {
@@ -101,7 +101,7 @@ in
       branch = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "The branch to track. Defaults to the one derived during setup.";
+        description = "The branch to track. Needed only when you do not want to follow the remote's default branch. Defaults to the one derived during setup.";
       };
 
       intervalMinutes = lib.mkOption {

@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -27,6 +28,9 @@ const AUTHENTICATION_PATTERNS: [&str; 5] = [
     "Permission denied (publickey)",
     "could not read Username",
 ];
+
+const MISSING_CONFIGURATION_HINT: &str = "Set services.flake-updater.settings.configuration to \
+the name of this computer's configuration.";
 
 #[derive(Clone, Default)]
 pub struct CancelToken(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -62,21 +66,110 @@ pub fn build(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<BuildOutcome, BuildFailure> {
+    let args: Vec<&OsStr> = vec![
+        OsStr::new("--extra-experimental-features"),
+        OsStr::new("nix-command flakes"),
+        OsStr::new("--option"),
+        OsStr::new("accept-flake-config"),
+        OsStr::new("false"),
+        OsStr::new("build"),
+        OsStr::new("--no-write-lock-file"),
+        OsStr::new("--out-link"),
+        out_link.as_os_str(),
+        OsStr::new("--print-out-paths"),
+        OsStr::new("--log-format"),
+        OsStr::new("internal-json"),
+        OsStr::new(installable),
+    ];
+
+    let (stdout_text, mut tracker) =
+        match run_logged(tools, "nix build", &args, cancel, on_progress) {
+            Ok(ok) => ok,
+            Err(BuildFailure::Cancelled) => return Err(BuildFailure::Cancelled),
+            Err(BuildFailure::Failed { message, log }) => {
+                return Err(BuildFailure::Failed {
+                    message: apply_missing_configuration_hint(&message),
+                    log,
+                });
+            }
+        };
+
+    let toplevel = stdout_text
+        .lines()
+        .next_back()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if toplevel.is_empty() {
+        return Err(BuildFailure::Failed {
+            message: "nix build produced no output path".to_string(),
+            log: tracker.error_log(),
+        });
+    }
+
+    let downloaded_bytes = tracker.downloaded_bytes();
+    on_progress(tracker.mark(90, "Comparing packages"));
+    let closure = if previous_toplevel.is_empty() {
+        None
+    } else {
+        closure_diff(tools, previous_toplevel, &toplevel).ok()
+    };
+
+    Ok(BuildOutcome {
+        toplevel,
+        previous_toplevel: previous_toplevel.to_string(),
+        downloaded_bytes,
+        closure,
+        local: None,
+    })
+}
+
+pub fn check(
+    tools: &NixTools,
+    flake_url: &str,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<(), BuildFailure> {
+    let args: Vec<&OsStr> = vec![
+        OsStr::new("--extra-experimental-features"),
+        OsStr::new("nix-command flakes"),
+        OsStr::new("--option"),
+        OsStr::new("accept-flake-config"),
+        OsStr::new("false"),
+        OsStr::new("flake"),
+        OsStr::new("check"),
+        OsStr::new("--no-write-lock-file"),
+        OsStr::new("--log-format"),
+        OsStr::new("internal-json"),
+        OsStr::new(flake_url),
+    ];
+
+    match run_logged(tools, "nix flake check", &args, cancel, on_progress) {
+        Ok(_) => Ok(()),
+        Err(BuildFailure::Cancelled) => Err(BuildFailure::Cancelled),
+        Err(BuildFailure::Failed { message, log }) => Err(BuildFailure::Failed {
+            message: format!("nix flake check failed: {message}"),
+            log,
+        }),
+    }
+}
+
+/// Shared by `build` and `check`: spawns `tools.nix` with `args`, applies the
+/// git-free environment, streams the internal-json log into a `Tracker` while
+/// forwarding throttled progress, kills the process group on cancellation,
+/// and turns a non-zero exit into a `BuildFailure` with the authentication
+/// hint applied. `name` only names the fallback message when no error line
+/// was seen.
+fn run_logged(
+    tools: &NixTools,
+    name: &str,
+    args: &[&OsStr],
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<(String, Tracker), BuildFailure> {
     let mut command = Command::new(&tools.nix);
     command
-        .arg("--extra-experimental-features")
-        .arg("nix-command flakes")
-        .arg("--option")
-        .arg("accept-flake-config")
-        .arg("false")
-        .arg("build")
-        .arg("--no-write-lock-file")
-        .arg("--out-link")
-        .arg(out_link)
-        .arg("--print-out-paths")
-        .arg("--log-format")
-        .arg("internal-json")
-        .arg(installable)
+        .args(args)
         .envs(tools.env.iter().cloned())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -192,38 +285,12 @@ pub fn build(
         let log = tracker.error_log();
         let message = tracker
             .error_message()
-            .unwrap_or_else(|| format!("nix build exited with {status}"));
+            .unwrap_or_else(|| format!("{name} exited with {status}"));
         let message = apply_authentication_hint(&message, &log);
         return Err(BuildFailure::Failed { message, log });
     }
 
-    let toplevel = stdout_text
-        .lines()
-        .next_back()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if toplevel.is_empty() {
-        return Err(BuildFailure::Failed {
-            message: "nix build produced no output path".to_string(),
-            log: tracker.error_log(),
-        });
-    }
-
-    let downloaded_bytes = tracker.downloaded_bytes();
-    on_progress(tracker.mark(90, "Comparing packages"));
-    let closure = if previous_toplevel.is_empty() {
-        None
-    } else {
-        closure_diff(tools, previous_toplevel, &toplevel).ok()
-    };
-
-    Ok(BuildOutcome {
-        toplevel,
-        previous_toplevel: previous_toplevel.to_string(),
-        downloaded_bytes,
-        closure,
-    })
+    Ok((stdout_text, tracker))
 }
 
 pub(crate) fn signal_group(pid: u32, signal: Signal) {
@@ -239,6 +306,14 @@ fn apply_authentication_hint(message: &str, log: &[String]) -> String {
         .any(|pattern| haystack.contains(pattern))
     {
         format!("{message}\n{AUTHENTICATION_HINT}")
+    } else {
+        message.to_string()
+    }
+}
+
+fn apply_missing_configuration_hint(message: &str) -> String {
+    if message.contains("does not provide attribute") {
+        format!("{message}\n{MISSING_CONFIGURATION_HINT}")
     } else {
         message.to_string()
     }

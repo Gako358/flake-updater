@@ -59,6 +59,8 @@ async fn run_client(command: Command) -> ExitCode {
         Command::Invoke { action } => send_action(&proxy, &action).await,
         Command::Check => send_action(&proxy, &Action::Check.to_string()).await,
         Command::Show => send_action(&proxy, &Action::Show.to_string()).await,
+        Command::Test => send_action(&proxy, &Action::Test.to_string()).await,
+        Command::Switch => send_action(&proxy, &Action::Switch.to_string()).await,
         Command::Update { clean } => cmd_update(&proxy, clean).await,
         Command::Clean { keep } => cmd_clean(&proxy, keep).await,
         Command::Setup {
@@ -1040,7 +1042,7 @@ mod tests {
 
         assert_eq!(
             effects,
-            vec![Effect::OpenApp],
+            vec![Effect::OpenApp, Effect::InspectLocal],
             "Action::Show must still produce an effect for there to be an order to prove"
         );
         assert_eq!(state.popup, Popup::Show, "the persisted field must change");

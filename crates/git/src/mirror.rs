@@ -214,7 +214,7 @@ pub(crate) fn ancestry_env(
 ) -> Result<Vec<(String, String)>, GitError> {
     let mut env = base_env.to_vec();
     if let Some(checkout) = checkout
-        && let Ok(dir) = object_dir(checkout, base_env)
+        && let Ok(dir) = git_path(checkout, "objects", base_env)
     {
         env.push((
             "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_string(),
@@ -224,9 +224,15 @@ pub(crate) fn ancestry_env(
     Ok(env)
 }
 
-fn object_dir(checkout: &Path, env: &[(String, String)]) -> Result<PathBuf, GitError> {
+/// Resolves a path reported by `git rev-parse --git-path <name>` (e.g. `objects`,
+/// `index`) against `checkout`, in case it comes back relative.
+pub(crate) fn git_path(
+    checkout: &Path,
+    name: &str,
+    env: &[(String, String)],
+) -> Result<PathBuf, GitError> {
     let mut cmd = command(checkout, env);
-    cmd.args(["rev-parse", "--git-path", "objects"]);
+    cmd.args(["rev-parse", "--git-path", name]);
     let rel = run(cmd, QUICK_TIMEOUT)?;
     let rel = rel.trim();
     let path = Path::new(rel);
@@ -235,6 +241,50 @@ fn object_dir(checkout: &Path, env: &[(String, String)]) -> Result<PathBuf, GitE
     } else {
         checkout.join(path)
     })
+}
+
+/// Finds the commit among `revision`'s and `tip`'s history (bounded to 200,
+/// excluding `revision`'s own parents) whose tree equals `tree`. Prefers a
+/// match other than `revision` itself, falling back to it.
+pub(crate) fn commit_with_tree(
+    mirror_dir: &Path,
+    checkout: Option<&Path>,
+    revision: &str,
+    tip: &str,
+    tree: &str,
+    env: &[(String, String)],
+) -> Result<Option<String>, GitError> {
+    let env = ancestry_env(checkout, env)?;
+    let mut cmd = command(mirror_dir, &env);
+    cmd.args([
+        "log",
+        "--max-count=200",
+        "--format=%H%x1f%T",
+        revision,
+        tip,
+        "--not",
+        &format!("{revision}^@"),
+    ]);
+    let out = run(cmd, QUICK_TIMEOUT)?;
+    let mut fallback = None;
+    for line in out.lines() {
+        let mut parts = line.splitn(2, '\u{1f}');
+        let Some(commit) = parts.next() else {
+            continue;
+        };
+        let Some(found_tree) = parts.next() else {
+            continue;
+        };
+        if found_tree.trim() != tree {
+            continue;
+        }
+        if commit == revision {
+            fallback = Some(commit.to_string());
+        } else {
+            return Ok(Some(commit.to_string()));
+        }
+    }
+    Ok(fallback)
 }
 
 pub(crate) fn is_ancestor(

@@ -140,6 +140,13 @@ impl Config {
         {
             return false;
         }
+        if self.preset()
+            && self.configuration.is_none()
+            && let Some(host_name) = &self.host_name
+            && host_name != &selection.configuration
+        {
+            return false;
+        }
         true
     }
 }
@@ -305,5 +312,30 @@ mod tests {
         assert!(flake_dir_config.accepts(&flake_dir_selection));
         flake_dir_selection.flake_dir = Some("other".to_string());
         assert!(!flake_dir_config.accepts(&flake_dir_selection));
+    }
+
+    #[test]
+    fn a_preset_follows_the_host_name_unless_a_configuration_is_set() {
+        let preset =
+            Config::from_json(r#"{"kind":"nixos","checkout":"/etc/nixos","host_name":"my-host"}"#)
+                .unwrap();
+        let mut selection = base_selection();
+        selection.preset = true;
+        selection.checkout = Some(PathBuf::from("/etc/nixos"));
+        selection.configuration = "my-host".to_string();
+        assert!(preset.accepts(&selection));
+
+        selection.configuration = "other-host".to_string();
+        assert!(!preset.accepts(&selection));
+
+        let preset_with_configuration = Config::from_json(
+            r#"{"kind":"nixos","checkout":"/etc/nixos","host_name":"my-host","configuration":"other-host"}"#,
+        )
+        .unwrap();
+        let mut explicit_selection = base_selection();
+        explicit_selection.preset = true;
+        explicit_selection.checkout = Some(PathBuf::from("/etc/nixos"));
+        explicit_selection.configuration = "other-host".to_string();
+        assert!(preset_with_configuration.accepts(&explicit_selection));
     }
 }

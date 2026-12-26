@@ -50,6 +50,14 @@ fn check_without_a_daemon_is_exit_3() {
 }
 
 #[test]
+fn test_without_a_daemon_is_exit_3() {
+    let status = without_a_session_bus(binary().arg("test"))
+        .status()
+        .expect("failed to run the binary");
+    assert_eq!(status.code(), Some(3));
+}
+
+#[test]
 fn setup_without_a_path_or_a_daemon_is_exit_3() {
     // Exercises the "no path given" -> `invoke setup` branch up to the
     // point where it needs the daemon, which this test deliberately lacks.

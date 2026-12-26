@@ -338,7 +338,11 @@ impl Ui {
 
         let buttons =
             model::build_buttons(&status.view.buttons, status.phase, status.summary.is_some());
-        root.append(&self.build_button_row(&buttons));
+        let (local, rest) = model::split_local(buttons, status.phase);
+        root.append(&self.build_button_row(&rest));
+        if !local.is_empty() {
+            root.append(&self.build_button_row(&local));
+        }
     }
 
     /// The page shape is unchanged, so only the text and numbers on the

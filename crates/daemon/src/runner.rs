@@ -12,9 +12,10 @@ use flake_updater_activation::{ActivationError, Activator};
 use flake_updater_contracts::activation::{ActivationKind, ActivationState};
 use flake_updater_contracts::config::{Config, Selection, Ui};
 use flake_updater_contracts::state::{
-    ActivationRecord, BuildFailure, CheckReport, Context, Effect, Event, Fullscreen, Operation,
-    Search,
+    ActivationRecord, BuildFailure, BuildOutcome, CheckReport, Context, Effect, Event, Fullscreen,
+    LocalSource, Operation, Search,
 };
+use flake_updater_contracts::status::Progress;
 use flake_updater_desktop::{DesktopKind, Notifier};
 use flake_updater_git::Repository;
 use flake_updater_nix::{CancelToken, NixTools, SystemPaths};
@@ -67,7 +68,13 @@ pub fn dispatch(
             tokio::spawn(prepare_effect(shared, snapshot, target, events));
         }
         Effect::Build { target } => {
-            tokio::spawn(build_effect(shared, snapshot, target, events));
+            tokio::spawn(build_effect(shared, snapshot, Work::Target(target), events));
+        }
+        Effect::BuildLocal { test } => {
+            tokio::spawn(build_effect(shared, snapshot, Work::Local { test }, events));
+        }
+        Effect::InspectLocal => {
+            tokio::spawn(inspect_local_effect(shared, snapshot, events));
         }
         Effect::CancelBuild => {
             tokio::spawn(async move {
@@ -220,10 +227,15 @@ async fn check_folder_effect(
     }
 }
 
+enum Work {
+    Target(String),
+    Local { test: bool },
+}
+
 async fn build_effect(
     shared: Arc<Shared>,
     snapshot: Snapshot,
-    target: String,
+    work: Work,
     events: mpsc::UnboundedSender<Event>,
 ) {
     let cancel = CancelToken::default();
@@ -232,7 +244,10 @@ async fn build_effect(
     let result = tokio::task::spawn_blocking({
         let shared = Arc::clone(&shared);
         let events = events.clone();
-        move || build(&shared, &snapshot, &target, &env, &cancel, &events)
+        move || match work {
+            Work::Target(target) => build(&shared, &snapshot, &target, &env, &cancel, &events),
+            Work::Local { test } => build_local(&shared, &snapshot, test, &env, &cancel, &events),
+        }
     })
     .await
     .unwrap_or_else(|_| {
@@ -242,6 +257,43 @@ async fn build_effect(
         })
     });
     let _ = events.send(Event::BuildFinished(result));
+}
+
+async fn inspect_local_effect(
+    shared: Arc<Shared>,
+    snapshot: Snapshot,
+    events: mpsc::UnboundedSender<Event>,
+) {
+    let env = with_ssh_auth_sock(ssh_auth_sock(&shared).await);
+    let events_for_task = events.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let repo = ensure_repository(&shared, &snapshot, &env)?;
+        inspect_local(&repo, &events_for_task)
+    })
+    .await;
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(message)) => {
+            eprintln!("flake-updater: cannot inspect the checkout: {message}");
+            let _ = events.send(Event::LocalInspected(None));
+        }
+        Err(_) => {
+            eprintln!(
+                "flake-updater: cannot inspect the checkout: the inspection task ended unexpectedly"
+            );
+            let _ = events.send(Event::LocalInspected(None));
+        }
+    }
+}
+
+/// Only the newest record for `toplevel` counts: one without a tree means the
+/// same system was later installed from a commit.
+fn newest_activation_tree(activations: &[ActivationRecord], toplevel: &str) -> Option<String> {
+    activations
+        .iter()
+        .rev()
+        .find(|record| record.toplevel == toplevel)
+        .and_then(|record| record.tree.clone())
 }
 
 fn run_check(
@@ -255,11 +307,22 @@ fn run_check(
     let mut running =
         flake_updater_nix::running_system(&shared.paths, shared.config.kind, &snapshot.activations)
             .map_err(|e| e.0)?;
+    // `assume_revision` (a freshly booted pending revision) takes precedence
+    // over a recorded tree.
+    let local_tree = assume_revision
+        .is_none()
+        .then(|| newest_activation_tree(&snapshot.activations, &running.toplevel))
+        .flatten();
     if let Some(revision) = assume_revision {
         running.revision = Some(revision);
     }
 
     repo.refresh().map_err(|e| e.0)?;
+
+    if let Some(tree) = &local_tree {
+        return repo.check_tree(running, tree).map_err(|e| e.0);
+    }
+
     let mut report = repo.check(running.clone()).map_err(|e| e.0)?;
 
     let unresolved = matches!(
@@ -287,6 +350,7 @@ fn run_check(
         let identified_record = identified.clone().map(|revision| ActivationRecord {
             toplevel: running.toplevel.clone(),
             revision,
+            tree: None,
         });
         if let Some(revision) = identified {
             running.revision = Some(revision);
@@ -361,6 +425,123 @@ fn build(
         cancel,
         &mut on_progress,
     )
+}
+
+/// Fits the two steps of a test into one bar that never goes back.
+fn test_progress(building: bool, progress: Progress) -> Progress {
+    if building {
+        Progress {
+            percent: 50 + progress.percent / 2,
+            text: progress.text,
+        }
+    } else {
+        Progress {
+            percent: progress.percent / 2,
+            text: format!("Flake check: {}", progress.text),
+        }
+    }
+}
+
+fn inspect_local(
+    repo: &Repository,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<Option<flake_updater_contracts::state::LocalChanges>, String> {
+    let changes = repo.local_changes().map_err(|e| e.0)?;
+    let _ = events.send(Event::LocalInspected(changes.clone()));
+    Ok(changes)
+}
+
+fn build_local(
+    shared: &Arc<Shared>,
+    snapshot: &Snapshot,
+    test: bool,
+    env: &[(String, String)],
+    cancel: &CancelToken,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<BuildOutcome, BuildFailure> {
+    let repo =
+        ensure_repository(shared, snapshot, env).map_err(|message| BuildFailure::Failed {
+            message,
+            log: Vec::new(),
+        })?;
+
+    let first = inspect_local(&repo, events)
+        .map_err(|message| BuildFailure::Failed {
+            message,
+            log: Vec::new(),
+        })?
+        .ok_or_else(|| BuildFailure::Failed {
+            message: "The checkout has no local changes.".to_string(),
+            log: Vec::new(),
+        })?;
+
+    let flake_url = repo.local_flake_url();
+
+    if test {
+        let mut tools = shared.tools.clone();
+        tools.env.extend(env.iter().cloned());
+        let events = events.clone();
+        let mut on_progress = move |progress| {
+            let _ = events.send(Event::BuildProgress(test_progress(false, progress)));
+        };
+        flake_updater_nix::check(&tools, &flake_url, cancel, &mut on_progress)?;
+    }
+
+    // Read fresh, not `operation.previous_toplevel`: that can be hours old.
+    let running = flake_updater_nix::running_system(&shared.paths, shared.config.kind, &[])
+        .map_err(|error| BuildFailure::Failed {
+            message: error.0,
+            log: Vec::new(),
+        })?;
+
+    let installable = flake_updater_nix::installable(
+        &flake_url,
+        shared.config.kind,
+        selection_configuration(snapshot),
+    );
+    let out_link = crate::store::pending_build_path(&shared.state_dir);
+    let mut tools = shared.tools.clone();
+    tools.env.extend(env.iter().cloned());
+    let progress_events = events.clone();
+    let mut on_progress = move |progress| {
+        let mapped = if test {
+            test_progress(true, progress)
+        } else {
+            progress
+        };
+        let _ = progress_events.send(Event::BuildProgress(mapped));
+    };
+    let outcome = flake_updater_nix::build(
+        &tools,
+        &installable,
+        &out_link,
+        &running.toplevel,
+        cancel,
+        &mut on_progress,
+    )?;
+
+    let built_tree = match inspect_local(&repo, events) {
+        Ok(Some(second)) => Ok(Some(second.tree)),
+        // Committed and pushed during the build, or discarded.
+        Ok(None) => repo.head_tree().map_err(|e| e.0),
+        Err(message) => Err(message),
+    }
+    .map_err(|message| BuildFailure::Failed {
+        message,
+        log: Vec::new(),
+    })?;
+    let tree = built_tree.filter(|tree| *tree == first.tree);
+
+    Ok(BuildOutcome {
+        toplevel: outcome.toplevel,
+        previous_toplevel: outcome.previous_toplevel,
+        downloaded_bytes: outcome.downloaded_bytes,
+        closure: outcome.closure,
+        local: Some(LocalSource {
+            revision: first.head,
+            tree,
+        }),
+    })
 }
 
 fn selection_configuration(snapshot: &Snapshot) -> &str {
@@ -643,6 +824,7 @@ impl<T: Send + 'static> ThenSend<T> for tokio::task::JoinHandle<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -669,16 +851,27 @@ mod tests {
             "flake-updater-runner-test-{}-{n}",
             std::process::id()
         ));
+        shared_with_tools(session, &dir, NixTools::default()).await
+    }
+
+    async fn shared_with_tools(
+        session: zbus::Connection,
+        dir: &Path,
+        tools: NixTools,
+    ) -> Arc<Shared> {
         Arc::new(Shared {
-            tools: NixTools::default(),
-            paths: SystemPaths::detect(&dir),
+            tools,
+            paths: SystemPaths {
+                current_system: dir.join("current-system"),
+                ..SystemPaths::detect(dir)
+            },
             places: Places {
-                home: dir.clone(),
+                home: dir.to_path_buf(),
                 etc_nixos: dir.join("etc-nixos"),
             },
             activator: Activator::System,
             config: Config::from_json(r#"{"kind":"nixos"}"#).unwrap(),
-            state_dir: dir,
+            state_dir: dir.to_path_buf(),
             session: session.clone(),
             notifier: Arc::new(Notifier::new(&session).await.unwrap()),
             cancel: Mutex::new(None),
@@ -890,6 +1083,7 @@ mod tests {
         let identified = Some(ActivationRecord {
             toplevel: "/nix/store/abc-system".to_string(),
             revision: "deadbeef".to_string(),
+            tree: None,
         });
         let searched = Search {
             toplevel: "/nix/store/abc-system".to_string(),
@@ -926,6 +1120,303 @@ mod tests {
 
         assert_eq!(merged.identified, None);
         assert_eq!(merged.searched, Some(searched));
+    }
+
+    fn fake_nix(dir: &Path, body: &str) -> NixTools {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("nix");
+        std::fs::write(&path, body).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        NixTools {
+            nix: path,
+            env: Vec::new(),
+        }
+    }
+
+    fn git_local(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed in {dir:?}");
+    }
+
+    fn local_checkout(dir: &Path) -> PathBuf {
+        let checkout = dir.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git_local(&checkout, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(checkout.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        git_local(&checkout, &["add", "."]);
+        git_local(&checkout, &["commit", "--quiet", "-m", "init"]);
+        std::fs::write(
+            checkout.join("flake.nix"),
+            "{ outputs = _: {}; } # local edit\n",
+        )
+        .unwrap();
+        checkout
+    }
+
+    fn local_selection(checkout: &Path) -> Selection {
+        Selection {
+            checkout: Some(checkout.to_path_buf()),
+            remote: None,
+            branch: "main".to_string(),
+            flake_dir: None,
+            configuration: "my-host".to_string(),
+            preset: false,
+        }
+    }
+
+    fn local_build_scratch_dir() -> PathBuf {
+        let n = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "flake-updater-runner-local-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("current-system")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_progress_never_goes_back_between_the_steps() {
+        let last_check = test_progress(
+            false,
+            Progress {
+                percent: 100,
+                text: "done".to_string(),
+            },
+        );
+        let first_build = test_progress(
+            true,
+            Progress {
+                percent: 0,
+                text: "start".to_string(),
+            },
+        );
+        assert!(
+            first_build.percent >= last_check.percent,
+            "check ended at {}, build started at {}",
+            last_check.percent,
+            first_build.percent
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_flake_check_stops_before_the_build() {
+        let Some(session) = session_for_test().await else {
+            return;
+        };
+        let dir = local_build_scratch_dir();
+        let checkout = local_checkout(&dir);
+
+        let marker = dir.join("build-called");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *\"flake check\"*) echo 'error: fake failure' >&2; exit 1 ;;\n  *build*) touch {} ; echo /nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-example-system ; exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+            marker.display()
+        );
+        let shared = shared_with_tools(session, &dir, fake_nix(&dir, &script)).await;
+        let snapshot = Snapshot {
+            selection: Some(local_selection(&checkout)),
+            ..Snapshot::default()
+        };
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let cancel = CancelToken::default();
+
+        let result = build_local(&shared, &snapshot, true, &[], &cancel, &events_tx);
+
+        assert!(
+            matches!(result, Err(BuildFailure::Failed { .. })),
+            "{result:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "the build must not run after a failing check"
+        );
+        let mut saw_inspected = false;
+        while let Ok(event) = events_rx.try_recv() {
+            if matches!(event, Event::LocalInspected(Some(_))) {
+                saw_inspected = true;
+            }
+        }
+        assert!(
+            saw_inspected,
+            "build_local must report the first inspection"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_passing_test_checks_then_builds_the_working_tree() {
+        let Some(session) = session_for_test().await else {
+            return;
+        };
+        let dir = local_build_scratch_dir();
+        let checkout = local_checkout(&dir);
+
+        let script = "#!/bin/sh\ncase \"$*\" in\n  *\"flake check\"*) exit 0 ;;\n  *build*) echo /nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-example-system ; exit 0 ;;\n  *) exit 1 ;;\nesac\n";
+        let shared = shared_with_tools(session, &dir, fake_nix(&dir, script)).await;
+        let snapshot = Snapshot {
+            selection: Some(local_selection(&checkout)),
+            ..Snapshot::default()
+        };
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let cancel = CancelToken::default();
+
+        let result = build_local(&shared, &snapshot, true, &[], &cancel, &events_tx);
+
+        let outcome = result.unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(
+            outcome.toplevel,
+            "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-example-system"
+        );
+        let local = outcome
+            .local
+            .expect("a local build must report a LocalSource");
+        assert!(
+            local.tree.is_some(),
+            "an unchanged tree must survive the build"
+        );
+
+        let mut inspections = 0;
+        while let Ok(event) = events_rx.try_recv() {
+            if matches!(event, Event::LocalInspected(_)) {
+                inspections += 1;
+            }
+        }
+        assert_eq!(
+            inspections, 2,
+            "build_local must inspect before and after the build"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Builds local changes on top of a pushed commit, with a fake `nix` whose
+    /// build step runs `during_build` in the checkout. Also returns what each
+    /// inspection reported.
+    async fn local_build_while(
+        session: zbus::Connection,
+        during_build: &str,
+    ) -> (
+        Result<BuildOutcome, BuildFailure>,
+        Vec<Option<flake_updater_contracts::state::LocalChanges>>,
+    ) {
+        let dir = local_build_scratch_dir();
+        let checkout = local_checkout(&dir);
+        git_local(&dir, &["init", "--bare", "--quiet", "remote.git"]);
+        let remote = dir.join("remote.git");
+        git_local(
+            &checkout,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git_local(&checkout, &["push", "--quiet", "-u", "origin", "main"]);
+
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *\" build \"*) cd {} && {during_build} && echo /nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-example-system ;;\n  *) exit 1 ;;\nesac\n",
+            checkout.display()
+        );
+        let shared = shared_with_tools(session, &dir, fake_nix(&dir, &script)).await;
+        let snapshot = Snapshot {
+            selection: Some(local_selection(&checkout)),
+            ..Snapshot::default()
+        };
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let cancel = CancelToken::default();
+
+        let result = build_local(&shared, &snapshot, false, &[], &cancel, &events_tx);
+
+        let mut inspections = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            if let Event::LocalInspected(changes) = event {
+                inspections.push(changes);
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        (result, inspections)
+    }
+
+    #[tokio::test]
+    async fn a_commit_and_push_during_the_build_keeps_the_tree() {
+        let Some(session) = session_for_test().await else {
+            return;
+        };
+        let (result, inspections) = local_build_while(
+            session,
+            "git -c user.name=Test -c user.email=test@example.invalid commit --quiet -am edit && git push --quiet",
+        )
+        .await;
+
+        let [Some(first), None] = inspections.as_slice() else {
+            panic!("the push must leave no local changes: {inspections:?}");
+        };
+        let local = result.unwrap().local.unwrap();
+        assert_eq!(local.tree.as_ref(), Some(&first.tree));
+    }
+
+    #[tokio::test]
+    async fn discarding_the_edit_during_the_build_drops_the_tree() {
+        let Some(session) = session_for_test().await else {
+            return;
+        };
+        let (result, inspections) =
+            local_build_while(session, "git checkout --quiet -- flake.nix").await;
+
+        assert!(
+            matches!(inspections.as_slice(), [Some(_), None]),
+            "{inspections:?}"
+        );
+        assert_eq!(result.unwrap().local.unwrap().tree, None);
+    }
+
+    #[tokio::test]
+    async fn a_failing_second_inspection_fails_the_build() {
+        let Some(session) = session_for_test().await else {
+            return;
+        };
+        let (result, inspections) = local_build_while(session, "rm .git/HEAD").await;
+
+        assert_eq!(inspections.len(), 1, "{inspections:?}");
+        let Err(BuildFailure::Failed { message, .. }) = result else {
+            panic!("expected a failure, got {result:?}");
+        };
+        assert!(message.contains("not a git repository"), "{message}");
+    }
+
+    #[test]
+    fn newest_activation_tree_uses_only_the_newest_record_of_the_toplevel() {
+        let record = |toplevel: &str, tree: Option<&str>| ActivationRecord {
+            toplevel: toplevel.to_string(),
+            revision: "deadbeef".to_string(),
+            tree: tree.map(str::to_string),
+        };
+        let mut activations = vec![
+            record("/nix/store/a-system", Some("old")),
+            record("/nix/store/a-system", Some("new")),
+            record("/nix/store/b-system", Some("other")),
+        ];
+        assert_eq!(
+            newest_activation_tree(&activations, "/nix/store/a-system").as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            newest_activation_tree(&activations, "/nix/store/c-system"),
+            None
+        );
+
+        activations.push(record("/nix/store/a-system", None));
+        assert_eq!(
+            newest_activation_tree(&activations, "/nix/store/a-system"),
+            None
+        );
     }
 
     struct FakeNotifications;

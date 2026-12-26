@@ -8,8 +8,8 @@ use flake_updater_contracts::config::TargetKind;
 use flake_updater_contracts::state::{ActivationRecord, BuildFailure};
 use flake_updater_contracts::status::ChangeKind;
 use flake_updater_nix::{
-    CancelToken, NixTools, SystemPaths, build, built_at, closure_diff, configurations, generations,
-    in_closure, out_path, restart_required, running_system, source_path,
+    CancelToken, NixTools, SystemPaths, build, built_at, check, closure_diff, configurations,
+    generations, in_closure, out_path, restart_required, running_system, source_path,
 };
 use tempfile::tempdir;
 
@@ -184,6 +184,139 @@ fn cancel_kills_child_processes() {
         !still_running,
         "the background child of the fake nix script should have been killed too"
     );
+}
+
+// ---------------------------------------------------------------------
+// AC-02, AC-04: flake check.
+// ---------------------------------------------------------------------
+
+#[test]
+fn check_passes_the_flake_and_no_lock_file_flag() {
+    let dir = tempdir().unwrap();
+    let recorded = dir.path().join("args.txt");
+    let script = format!("#!/bin/sh\necho \"$@\" > {}\n", recorded.display());
+    let nix = write_script(dir.path(), "nix", &script);
+    let cancel = CancelToken::default();
+
+    let result = check(&tools(nix), "git+file:///repo", &cancel, &mut |_| {});
+
+    assert!(result.is_ok(), "expected success, got {result:?}");
+    let args = fs::read_to_string(&recorded).unwrap();
+    assert!(args.contains("flake check"));
+    assert!(args.contains("--no-write-lock-file"));
+    assert!(args.contains("git+file:///repo"));
+}
+
+#[test]
+fn a_failing_check_names_the_step() {
+    let dir = tempdir().unwrap();
+    let script = "#!/bin/sh
+cat <<'NIXFIXTURE' >&2
+@nix {\"action\":\"msg\",\"level\":0,\"msg\":\"flake check failed for host\"}
+NIXFIXTURE
+exit 1
+";
+    let nix = write_script(dir.path(), "nix", script);
+    let cancel = CancelToken::default();
+
+    let result = check(&tools(nix), "git+file:///repo", &cancel, &mut |_| {});
+
+    match result {
+        Err(BuildFailure::Failed { message, .. }) => {
+            assert_eq!(
+                message,
+                "nix flake check failed: flake check failed for host"
+            );
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cancelled_check_kills_its_children() {
+    let dir = tempdir().unwrap();
+    let pidfile = dir.path().join("sleep.pid");
+    let script = "#!/bin/sh\ntrap 'exit 130' INT TERM\nsleep 50 &\necho $! > \"$PIDFILE\"\nwait\n";
+    let nix = write_script(dir.path(), "nix", script);
+    let tools = NixTools {
+        nix,
+        env: vec![(
+            "PIDFILE".to_string(),
+            pidfile.to_string_lossy().into_owned(),
+        )],
+    };
+    let cancel = CancelToken::default();
+
+    let watcher_cancel = cancel.clone();
+    let pidfile_watch = pidfile.clone();
+    let watcher = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pidfile_watch.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the fake nix script never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        watcher_cancel.cancel();
+    });
+
+    let result = check(&tools, "git+file:///repo", &cancel, &mut |_| {});
+    watcher.join().unwrap();
+    assert!(
+        matches!(result, Err(BuildFailure::Cancelled)),
+        "expected Cancelled, got {result:?}"
+    );
+
+    let pid: i32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let still_running = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !still_running,
+        "the background child of the fake nix script should have been killed too"
+    );
+}
+
+#[test]
+fn a_missing_configuration_names_the_option() {
+    let dir = tempdir().unwrap();
+    let script = "#!/bin/sh
+cat <<'NIXFIXTURE' >&2
+@nix {\"action\":\"msg\",\"level\":0,\"msg\":\"error: flake does not provide attribute nixosConfigurations.foo\"}
+NIXFIXTURE
+exit 1
+";
+    let nix = write_script(dir.path(), "nix", script);
+    let cancel = CancelToken::default();
+    let out_link = dir.path().join("pending-build");
+
+    let result = build(
+        &tools(nix),
+        "flake#installable",
+        &out_link,
+        "",
+        &cancel,
+        &mut |_| {},
+    );
+
+    match result {
+        Err(BuildFailure::Failed { message, .. }) => {
+            assert!(message.contains("does not provide attribute"));
+            assert!(message.contains(
+                "Set services.flake-updater.settings.configuration to the name of this computer's configuration."
+            ));
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -486,6 +619,7 @@ fn running_system_prefers_a_matching_activation_over_the_dirty_revision() {
     let activations = vec![ActivationRecord {
         toplevel: canonical_toplevel,
         revision: known_revision.clone(),
+        tree: None,
     }];
 
     let running = running_system(&paths, TargetKind::Nixos, &activations).unwrap();
@@ -521,10 +655,12 @@ fn running_system_uses_the_newest_matching_activation() {
         ActivationRecord {
             toplevel: canonical_toplevel.clone(),
             revision: oldest_revision,
+            tree: None,
         },
         ActivationRecord {
             toplevel: canonical_toplevel,
             revision: newest_revision.clone(),
+            tree: None,
         },
     ];
 

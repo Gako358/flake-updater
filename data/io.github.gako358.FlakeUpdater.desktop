@@ -2,9 +2,7 @@
 Type=Application
 Name=Flake Updater
 Comment=Install system updates from your git remote
-Exec=flake-updater-gtk
+Exec=flake-updater show
 Icon=io.github.gako358.FlakeUpdater
 Terminal=false
-NoDisplay=true
-DBusActivatable=true
 Categories=System;

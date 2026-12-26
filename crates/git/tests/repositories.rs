@@ -45,6 +45,15 @@ fn init_repo(dir: &Path, home: &Path, branch: &str) {
     git(dir, home, &["init", "--quiet", "--initial-branch", branch]);
 }
 
+fn init_bare(dir: &Path, home: &Path, branch: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(
+        dir,
+        home,
+        &["init", "--quiet", "--bare", "--initial-branch", branch],
+    );
+}
+
 fn commit_at(
     dir: &Path,
     home: &Path,
@@ -816,4 +825,548 @@ fn checkout_candidates_includes_head_when_built_at_is_unset() {
     );
     let candidates = repo.candidates(None).unwrap();
     assert_eq!(candidates.first(), Some(&h));
+}
+
+// ---------------------------------------------------------------------
+// local_changes, local content identity and check_tree.
+// ---------------------------------------------------------------------
+
+#[test]
+fn local_changes_is_none_for_a_clean_pushed_checkout() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    assert_eq!(repo.local_changes().unwrap(), None);
+}
+
+#[test]
+fn local_changes_counts_changed_unpushed_and_untracked() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+
+    std::fs::write(checkout.path().join("a.txt"), "changed").unwrap();
+    std::fs::write(checkout.path().join("new.txt"), "new").unwrap();
+    let local_commit = commit_at(checkout.path(), home.path(), 2000, "b.txt", "b", "local");
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let changes = repo.local_changes().unwrap().unwrap();
+    assert_eq!(changes.changed, 1);
+    assert_eq!(changes.unpushed, 1);
+    assert_eq!(changes.untracked, 1);
+    assert_eq!(changes.head, local_commit);
+    assert!(!changes.tree.is_empty());
+}
+
+/// A push from the checkout updates the checkout's own tracking ref as a
+/// side effect, so the unpushed commit is noticed without a `refresh`.
+#[test]
+fn a_manual_push_is_noticed_without_a_fetch() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_bare(origin.path(), home.path(), "main");
+    let seed = TempDir::new().unwrap();
+    init_repo(seed.path(), home.path(), "main");
+    git(
+        seed.path(),
+        home.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &origin.path().display().to_string(),
+        ],
+    );
+    commit_at(seed.path(), home.path(), 1000, "a.txt", "a", "a");
+    git(
+        seed.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+    commit_at(checkout.path(), home.path(), 2000, "b.txt", "b", "local");
+    git(
+        checkout.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    // No `refresh`: the mirror never learns about the push.
+    assert_eq!(repo.local_changes().unwrap(), None);
+}
+
+/// Content is identified by a git tree, so it stays the same after the
+/// edit it describes is committed.
+#[test]
+fn the_tree_stays_the_same_after_a_commit() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+
+    std::fs::write(checkout.path().join("a.txt"), "changed").unwrap();
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let before = repo.local_changes().unwrap().unwrap();
+
+    git(checkout.path(), home.path(), &["add", "a.txt"]);
+    git_at(
+        checkout.path(),
+        home.path(),
+        2000,
+        &["commit", "--quiet", "-m", "local"],
+    );
+
+    let after = repo.local_changes().unwrap().unwrap();
+    assert_eq!(after.tree, before.tree);
+}
+
+/// The edit keeps the size and the mtime that `git add` recorded, so only an
+/// index that is not newer than the file makes git compare the content. The
+/// fixed times stand for an add and an edit within one second.
+#[test]
+fn the_tree_sees_an_edit_right_after_git_add() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+
+    // The ctime cannot be set by hand.
+    git(
+        checkout.path(),
+        home.path(),
+        &["config", "core.trustctime", "false"],
+    );
+    let file = checkout.path().join("a.txt");
+    let edited = std::time::SystemTime::now() - Duration::from_secs(60);
+    let set_modified = |path: &Path| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(edited)
+            .unwrap();
+    };
+    std::fs::write(&file, "one").unwrap();
+    set_modified(&file);
+    git(checkout.path(), home.path(), &["add", "a.txt"]);
+    set_modified(&checkout.path().join(".git/index"));
+    std::fs::write(&file, "two").unwrap();
+    set_modified(&file);
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let changes = repo.local_changes().unwrap().unwrap();
+
+    // The scratch objects behind `changes.tree` are gone again by now, so
+    // compare it against a real commit of the same, current content instead
+    // of reading the ephemeral tree directly.
+    git(checkout.path(), home.path(), &["add", "a.txt"]);
+    git_at(
+        checkout.path(),
+        home.path(),
+        2000,
+        &["commit", "--quiet", "-m", "local"],
+    );
+    let mut tree_cmd = command(checkout.path(), &test_env(home.path()));
+    tree_cmd.args(["rev-parse", "HEAD^{tree}"]);
+    let committed_tree = run(tree_cmd, TIMEOUT).unwrap().trim().to_string();
+
+    assert_eq!(changes.tree, committed_tree);
+}
+
+#[test]
+fn inspecting_leaves_the_checkout_and_its_hooks_alone() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+
+    let index_path = checkout.path().join(".git/index");
+    let before_index = std::fs::read(&index_path).unwrap();
+    let before_mtime = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+
+    let hooks_dir = checkout.path().join(".git/hooks");
+    let sentinel = checkout.path().join("hook-ran");
+    let hook_path = hooks_dir.join("post-index-change");
+    std::fs::write(
+        &hook_path,
+        format!("#!/bin/sh\ntouch {}\n", sentinel.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms).unwrap();
+    }
+
+    std::fs::write(checkout.path().join("a.txt"), "changed").unwrap();
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    repo.local_changes().unwrap();
+
+    assert!(!sentinel.exists(), "the checkout's hook must not run");
+    let after_index = std::fs::read(&index_path).unwrap();
+    assert_eq!(
+        before_index, after_index,
+        "the checkout's index must stay unchanged"
+    );
+    let after_mtime = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    assert_eq!(
+        before_mtime, after_mtime,
+        "the checkout's index mtime must stay unchanged"
+    );
+}
+
+#[test]
+fn inspecting_writes_no_shared_index_into_the_checkout() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+    git(
+        checkout.path(),
+        home.path(),
+        &["config", "core.splitIndex", "true"],
+    );
+    std::fs::write(checkout.path().join("a.txt"), "changed").unwrap();
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    assert!(repo.local_changes().unwrap().is_some());
+
+    let shared: Vec<_> = std::fs::read_dir(checkout.path().join(".git"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("sharedindex"))
+        .collect();
+    assert!(shared.is_empty(), "unexpected files: {shared:?}");
+}
+
+#[test]
+fn local_changes_work_on_a_detached_head() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+    let h = head(checkout.path(), home.path());
+    git(checkout.path(), home.path(), &["checkout", "--quiet", &h]);
+
+    std::fs::write(checkout.path().join("a.txt"), "changed").unwrap();
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let changes = repo.local_changes().unwrap().unwrap();
+    assert_eq!(changes.changed, 1);
+    assert_eq!(changes.head, h);
+}
+
+/// With `HEAD` a symbolic ref to the remote tracking ref itself, a
+/// commit moves that ref too, so it must be left out of the unpushed count.
+#[test]
+fn unpushed_work_is_seen_when_head_is_the_tracking_ref() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+    git(
+        checkout.path(),
+        home.path(),
+        &["symbolic-ref", "HEAD", "refs/remotes/origin/main"],
+    );
+
+    let b = commit_at(checkout.path(), home.path(), 2000, "b.txt", "b", "local");
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let changes = repo.local_changes().unwrap().unwrap();
+    assert_eq!(changes.unpushed, 1);
+    assert_eq!(changes.head, b);
+}
+
+#[test]
+fn head_tree_is_the_local_tree_once_it_is_committed_and_pushed() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_bare(origin.path(), home.path(), "main");
+    let seed = TempDir::new().unwrap();
+    init_repo(seed.path(), home.path(), "main");
+    git(
+        seed.path(),
+        home.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &origin.path().display().to_string(),
+        ],
+    );
+    commit_at(seed.path(), home.path(), 1000, "a.txt", "a", "a");
+    git(
+        seed.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+    std::fs::write(checkout.path().join("a.txt"), "edited").unwrap();
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let before = repo.local_changes().unwrap().unwrap();
+    assert_ne!(repo.head_tree().unwrap().as_ref(), Some(&before.tree));
+
+    git(checkout.path(), home.path(), &["add", "a.txt"]);
+    git_at(
+        checkout.path(),
+        home.path(),
+        2000,
+        &["commit", "--quiet", "-m", "local"],
+    );
+    git(
+        checkout.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    assert_eq!(repo.local_changes().unwrap(), None);
+    assert_eq!(repo.head_tree().unwrap(), Some(before.tree));
+}
+
+#[test]
+fn head_tree_is_none_without_a_checkout() {
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let repo = Repository::new(state.path(), &selection_remote(origin.path(), "main"), &[]);
+    assert_eq!(repo.head_tree().unwrap(), None);
+}
+
+#[test]
+fn check_tree_matches_the_pushed_commit() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_bare(origin.path(), home.path(), "main");
+    let seed = TempDir::new().unwrap();
+    init_repo(seed.path(), home.path(), "main");
+    git(
+        seed.path(),
+        home.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &origin.path().display().to_string(),
+        ],
+    );
+    let a = commit_at(seed.path(), home.path(), 1000, "a.txt", "a", "a");
+    git(
+        seed.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+    std::fs::write(checkout.path().join("a.txt"), "edited").unwrap();
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let before_changes = repo.local_changes().unwrap().unwrap();
+
+    git(checkout.path(), home.path(), &["add", "a.txt"]);
+    git_at(
+        checkout.path(),
+        home.path(),
+        2000,
+        &["commit", "--quiet", "-m", "edit"],
+    );
+    let pushed = head(checkout.path(), home.path());
+    git(
+        checkout.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+    repo.refresh().unwrap();
+
+    let report = repo
+        .check_tree(running(Some(&a)), &before_changes.tree)
+        .unwrap();
+    assert_eq!(report.relation, Relation::UpToDate);
+    assert_eq!(report.target.unwrap().revision, pushed);
+}
+
+#[test]
+fn check_tree_reports_only_the_later_commits() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_bare(origin.path(), home.path(), "main");
+    let seed = TempDir::new().unwrap();
+    init_repo(seed.path(), home.path(), "main");
+    git(
+        seed.path(),
+        home.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &origin.path().display().to_string(),
+        ],
+    );
+    let a = commit_at(seed.path(), home.path(), 1000, "a.txt", "a", "a");
+    git(
+        seed.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+    std::fs::write(checkout.path().join("a.txt"), "edited").unwrap();
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+    let before_changes = repo.local_changes().unwrap().unwrap();
+
+    git(checkout.path(), home.path(), &["add", "a.txt"]);
+    git_at(
+        checkout.path(),
+        home.path(),
+        2000,
+        &["commit", "--quiet", "-m", "edit"],
+    );
+    git(
+        checkout.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    git(
+        seed.path(),
+        home.path(),
+        &["pull", "--quiet", "origin", "main"],
+    );
+    let d = commit_at(seed.path(), home.path(), 3000, "d.txt", "d", "d");
+    git(
+        seed.path(),
+        home.path(),
+        &["push", "--quiet", "origin", "main"],
+    );
+
+    repo.refresh().unwrap();
+    let report = repo
+        .check_tree(running(Some(&a)), &before_changes.tree)
+        .unwrap();
+    assert_eq!(report.relation, Relation::Behind);
+    let target = report.target.unwrap();
+    assert_eq!(target.revision, d);
+    assert_eq!(target.commits_total, 1);
+    assert_eq!(target.commits[0].id, d);
+}
+
+/// Without a matching commit, an otherwise up to date relation must not
+/// claim the running, uncommitted content is the remote's.
+#[test]
+fn check_tree_never_calls_unknown_content_up_to_date() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let origin = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    init_repo(origin.path(), home.path(), "main");
+    let a = commit_at(origin.path(), home.path(), 1000, "a.txt", "a", "a");
+    clone_checkout(origin.path(), checkout.path(), home.path(), "main");
+
+    let repo = Repository::new(
+        state.path(),
+        &selection_checkout(checkout.path(), "main"),
+        &[],
+    );
+    repo.refresh().unwrap();
+
+    let unknown_tree = "0".repeat(40);
+    let report = repo.check_tree(running(Some(&a)), &unknown_tree).unwrap();
+    assert_eq!(report.relation, Relation::Diverged);
 }

@@ -29,6 +29,29 @@ struct Resolved {
     branch: String,
 }
 
+/// The configuration name when it can be known without reading the flake.
+fn known_configuration(config: &Config) -> Option<String> {
+    if let Some(configuration) = &config.configuration {
+        return Some(configuration.clone());
+    }
+    match crate::default_names(config).as_slice() {
+        [name] => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// The default branch git recorded when the checkout was cloned, read
+/// locally without touching the network.
+fn recorded_default_branch(checkout: &Path, env: &[(String, String)]) -> Option<String> {
+    let mut cmd = command(checkout, env);
+    cmd.args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+    let out = run(cmd, LOCAL_TIMEOUT).ok()?;
+    out.trim()
+        .strip_prefix("refs/remotes/origin/")
+        .map(str::to_string)
+        .filter(|name| !name.is_empty())
+}
+
 /// Implements "Checking the choice". `path` empty means the folder or remote
 /// from `config`; an option that is set always replaces the derived value.
 pub fn inspect(
@@ -41,17 +64,15 @@ pub fn inspect(
 ) -> Result<SetupOutcome, SetupError> {
     let resolved = resolve(places, config, path, &tools.env)?;
 
-    let source_fixed = config.checkout.is_some() || config.remote.is_some();
-    let everything_fixed =
-        source_fixed && config.branch.is_some() && config.configuration.is_some();
-
-    if everything_fixed {
+    if config.preset()
+        && let Some(configuration) = known_configuration(config)
+    {
         return Ok(SetupOutcome::Ready(Selection {
             checkout: resolved.checkout,
             remote: resolved.remote,
             branch: resolved.branch,
             flake_dir: resolved.flake_dir,
-            configuration: config.configuration.clone().expect("checked above"),
+            configuration,
             preset: config.preset(),
         }));
     }
@@ -109,6 +130,20 @@ pub fn inspect(
 
     let chosen = match wanted {
         Some(name) if names.contains(&name) => name,
+        // Home Manager allows two possible names, so no match is an error
+        // naming the option, never a question.
+        _ if config.kind == TargetKind::HomeManager
+            && config.preset()
+            && config.configuration.is_none() =>
+        {
+            let expected = crate::default_names(config);
+            return Err(SetupError::Invalid(format!(
+                "This flake has no configuration called {} or {}. Set services.flake-updater.settings.configuration to one of: {}.",
+                expected[0],
+                expected[1],
+                names.join(", ")
+            )));
+        }
         _ => {
             return Ok(SetupOutcome::PickConfiguration {
                 path: path.to_string(),
@@ -312,6 +347,15 @@ fn resolve_branch(
 ) -> Result<String, SetupError> {
     if let Some(branch) = &config.branch {
         return Ok(branch.clone());
+    }
+    // With a wiped root, the checked out feature branch would otherwise be
+    // followed instead of the remote's default.
+    if config.checkout.is_some()
+        && config.remote.is_none()
+        && let ConfigSource::Checkout(checkout) = source
+        && let Some(branch) = recorded_default_branch(checkout, env)
+    {
+        return Ok(branch);
     }
     if let Some(name) = current
         && tracks_same_name(source, name, env)

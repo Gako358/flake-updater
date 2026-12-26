@@ -6,6 +6,11 @@
   desktop,
 }:
 let
+  # Cosmic's preset checkout has no `settings.configuration`, so the daemon
+  # matches the host name (the test node's default, "machine") instead of
+  # the "testhost" name the other two desktops get through interactive setup.
+  configurationName = if desktop == "cosmic" then "machine" else "testhost";
+
   # A self-contained fixture flake reused from tests/vm.nix; the checkouts
   # are created at VM runtime by cloning the bare mirror, so they are real
   # git checkouts, not store symlinks.
@@ -25,7 +30,7 @@ let
         cat > flake.nix <<'EOF'
         {
           outputs = _: {
-              nixosConfigurations.testhost.config.system.build.toplevel = derivation {
+              nixosConfigurations.${configurationName}.config.system.build.toplevel = derivation {
                 name = "fake-toplevel";
                 system = "x86_64-linux";
                 # A static busybox committed next to this flake.nix (see
@@ -173,7 +178,13 @@ nixosTest {
     # for alice's checkout and the Hyprland push subtest.
     systemd.services.flake-updater-vm-fixture = {
       wantedBy = [ "multi-user.target" ];
-      before = [ "multi-user.target" ];
+      # On Cosmic, alice's preset checkout must exist before her autologin
+      # session (and the daemon it starts) can see it; the other desktops
+      # discover the checkout themselves and tolerate it arriving later.
+      before = [
+        "multi-user.target"
+      ]
+      ++ lib.optional (desktop == "cosmic") "systemd-user-sessions.service";
       path = [ pkgs.git ];
       serviceConfig = {
         Type = "oneshot";
@@ -199,7 +210,12 @@ nixosTest {
       '';
     };
 
-    services.flake-updater.enable = true;
+    services.flake-updater = {
+      enable = true;
+    }
+    // lib.optionalAttrs (desktop == "cosmic") {
+      settings.checkout = "/home/alice/dotfiles";
+    };
   };
 
   testScript = ''
@@ -249,7 +265,8 @@ nixosTest {
     machine.wait_until_succeeds(
         run_as("alice", "systemctl --user is-active flake-updater.service"), timeout=60
     )
-
+  ''
+  + lib.optionalString (desktop != "cosmic") ''
     with subtest("setup offers the discovered test folder"):
         try:
             machine.wait_until_succeeds(
@@ -281,7 +298,7 @@ nixosTest {
             run_as("alice", "busctl --user list") + " | grep -q io.github.gako358.FlakeUpdater"
         )
   ''
-  + lib.optionalString (desktop == "gnome" || desktop == "cosmic") ''
+  + lib.optionalString (desktop == "gnome") ''
     with subtest("the discovered folder is chosen and the configuration is ready"):
         machine.succeed(
             run_as(
@@ -297,6 +314,50 @@ nixosTest {
   + lib.optionalString (desktop == "cosmic") ''
     with subtest("a polkit agent is registered"):
         machine.wait_until_succeeds("pgrep -f cosmic-osd")
+
+    with subtest("enable and checkout are a complete setup"):
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json")
+                + ' | grep -Eq ".phase.:.(idle|available|blocked)."',
+                timeout=60,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+        _, notify_log = machine.execute("cat /tmp/notify.log 2>&1")
+        assert "Set up system updates" not in notify_log, notify_log
+
+    with subtest("local changes: test then switch"):
+        machine.succeed(
+            run_as(
+                "alice",
+                "sed -i 's/fake-toplevel/local-toplevel/' /home/alice/dotfiles/flake.nix",
+            )
+        )
+        machine.succeed(run_as("alice", "flake-updater test"))
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json") + ' | grep -q "Test passed"',
+                timeout=120,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+        _, profile = machine.execute("readlink -f /nix/var/nix/profiles/system")
+        assert "local-toplevel" not in profile, profile
+
+        machine.succeed(run_as("alice", "flake-updater switch"))
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json") + ' | grep -q "Changes installed"',
+                timeout=120,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+        _, profile = machine.execute("readlink -f /nix/var/nix/profiles/system")
+        assert "local-toplevel" in profile, profile
   ''
   + lib.optionalString (desktop == "hyprland") ''
     import time
@@ -317,6 +378,36 @@ nixosTest {
             run_as("alice", "flake-updater status --json")
             + ' | grep -Eq ".phase.:.(idle|available|blocked)."'
         )
+
+    with subtest("the installed launcher entry runs `flake-updater show`"):
+        desktop_entry = machine.succeed(
+            "cat /run/current-system/sw/share/applications/io.github.gako358.FlakeUpdater.desktop"
+        )
+        assert "Exec=flake-updater show" in desktop_entry, desktop_entry
+
+    with subtest("the panel is centered on the monitor"):
+        import json
+
+        sig = machine.succeed("ls /run/user/1000/hypr").strip().splitlines()[0]
+
+        def hyprctl(cmd):
+            return run_as("alice", f"HYPRLAND_INSTANCE_SIGNATURE={sig} hyprctl {cmd}")
+
+        machine.succeed(run_as("alice", "flake-updater show"))
+        machine.wait_until_succeeds(hyprctl("-j layers") + ' | grep -q flake-updater')
+        layers = json.loads(machine.succeed(hyprctl("-j layers")))
+        monitors = json.loads(machine.succeed(hyprctl("-j monitors")))
+        rect = next(
+            layer
+            for monitor_layers in layers.values()
+            for level in monitor_layers["levels"].values()
+            for layer in level
+            if layer["namespace"] == "flake-updater"
+        )
+        monitor = monitors[0]
+        assert abs((rect["x"] + rect["w"] / 2) - monitor["width"] / 2) <= 2, (rect, monitor)
+        assert abs((rect["y"] + rect["h"] / 2) - monitor["height"] / 2) <= 2, (rect, monitor)
+        machine.succeed(run_as("alice", "flake-updater invoke hide"))
 
     with subtest("a new commit is pushed to the mirror, and the update is found"):
         machine.succeed(

@@ -124,6 +124,42 @@ fn make_project(root: &Path, branch: &str, attr: &str, names: &[&str]) -> Projec
     Project { checkout }
 }
 
+/// `make_project` clones an empty remote, for which git records no
+/// `refs/remotes/origin/HEAD`; here the remote has `branch` before the clone.
+fn make_project_with_recorded_head(
+    root: &Path,
+    branch: &str,
+    attr: &str,
+    names: &[&str],
+) -> Project {
+    let remote = root.join("remote.git");
+    fs::create_dir_all(&remote).unwrap();
+    git(
+        &remote,
+        &["init", "--bare", "--quiet", "--initial-branch", branch],
+    );
+
+    let seed = root.join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "--quiet", "-b", branch]);
+    fs::write(seed.join("flake.nix"), flake_nix(attr, names)).unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "--quiet", "-m", "init"]);
+    git(
+        &seed,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&seed, &["push", "--quiet", "-u", "origin", branch]);
+
+    git(
+        root,
+        &["clone", "--quiet", remote.to_str().unwrap(), "checkout"],
+    );
+    let checkout = root.join("checkout");
+
+    Project { checkout }
+}
+
 mod search {
     use super::*;
 
@@ -944,6 +980,179 @@ mod check {
             SetupOutcome::Ready(selection) => assert_eq!(selection.configuration, "my-host"),
             other => panic!("expected Ready, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_preset_checkout_is_ready_offline_without_nix() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project = make_project(&home, "main", "nixosConfigurations", &["my-host"]);
+        git(
+            &project.checkout,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/broken-remote.git",
+            ],
+        );
+        let mut config = base_config(TargetKind::Nixos);
+        config.checkout = Some(project.checkout.clone());
+        config.host_name = Some("my-host".to_string());
+        let tools = tools_pointing_at(PathBuf::from("/nonexistent-nix"));
+
+        let outcome = inspect(
+            &tools,
+            &state_dir(tmp.path()),
+            &places_with_home(&home),
+            &config,
+            "",
+            "",
+        )
+        .unwrap();
+        match outcome {
+            SetupOutcome::Ready(selection) => {
+                assert_eq!(selection.branch, "main");
+                assert_eq!(selection.configuration, "my-host");
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_preset_checkout_follows_the_recorded_default_branch() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project =
+            make_project_with_recorded_head(&home, "main", "nixosConfigurations", &["my-host"]);
+        git(&project.checkout, &["checkout", "--quiet", "-b", "feature"]);
+        git(
+            &project.checkout,
+            &["push", "--quiet", "-u", "origin", "feature"],
+        );
+        let mut config = base_config(TargetKind::Nixos);
+        config.checkout = Some(project.checkout.clone());
+        config.host_name = Some("my-host".to_string());
+        let tools = tools_pointing_at(PathBuf::from("/nonexistent-nix"));
+
+        let outcome = inspect(
+            &tools,
+            &state_dir(tmp.path()),
+            &places_with_home(&home),
+            &config,
+            "",
+            "",
+        )
+        .unwrap();
+        match outcome {
+            SetupOutcome::Ready(selection) => assert_eq!(selection.branch, "main"),
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_preset_checkout_without_a_recorded_branch_uses_the_tracked_one() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project = make_project(&home, "main", "nixosConfigurations", &["my-host"]);
+        git(&project.checkout, &["checkout", "--quiet", "-b", "feature"]);
+        git(
+            &project.checkout,
+            &["push", "--quiet", "-u", "origin", "feature"],
+        );
+        git(&project.checkout, &["remote", "set-head", "origin", "-d"]);
+        let mut config = base_config(TargetKind::Nixos);
+        config.checkout = Some(project.checkout.clone());
+        config.host_name = Some("my-host".to_string());
+        let tools = tools_pointing_at(PathBuf::from("/nonexistent-nix"));
+
+        let outcome = inspect(
+            &tools,
+            &state_dir(tmp.path()),
+            &places_with_home(&home),
+            &config,
+            "",
+            "",
+        )
+        .unwrap();
+        match outcome {
+            SetupOutcome::Ready(selection) => assert_eq!(selection.branch, "feature"),
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_preset_accepts_a_head_on_the_tracking_ref() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project =
+            make_project_with_recorded_head(&home, "main", "nixosConfigurations", &["my-host"]);
+        git(
+            &project.checkout,
+            &["symbolic-ref", "HEAD", "refs/remotes/origin/main"],
+        );
+        git(
+            &project.checkout,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/broken-remote.git",
+            ],
+        );
+        let mut config = base_config(TargetKind::Nixos);
+        config.checkout = Some(project.checkout.clone());
+        config.host_name = Some("my-host".to_string());
+        let tools = tools_pointing_at(PathBuf::from("/nonexistent-nix"));
+
+        let outcome = inspect(
+            &tools,
+            &state_dir(tmp.path()),
+            &places_with_home(&home),
+            &config,
+            "",
+            "",
+        )
+        .unwrap();
+        match outcome {
+            SetupOutcome::Ready(selection) => {
+                assert_eq!(selection.branch, "main");
+                assert_eq!(selection.configuration, "my-host");
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_home_manager_preset_without_a_match_names_the_option() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project = make_project(
+            &home,
+            "main",
+            "homeConfigurations",
+            &["totally-different-name"],
+        );
+        let mut config = base_config(TargetKind::HomeManager);
+        config.checkout = Some(project.checkout.clone());
+        let expected_names = default_names(&config);
+        let tools = tools_pointing_at(fake_nix_names(tmp.path(), &["totally-different-name"]));
+
+        let result = inspect(
+            &tools,
+            &state_dir(tmp.path()),
+            &places_with_home(&home),
+            &config,
+            "",
+            "",
+        );
+        assert_eq!(
+            result,
+            Err(SetupError::Invalid(format!(
+                "This flake has no configuration called {} or {}. Set services.flake-updater.settings.configuration to one of: totally-different-name.",
+                expected_names[0], expected_names[1]
+            )))
+        );
     }
 }
 
