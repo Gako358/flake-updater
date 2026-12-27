@@ -2,6 +2,7 @@ mod badge;
 mod client;
 mod history;
 mod model;
+mod roll_back;
 mod setup;
 mod style;
 mod summary;

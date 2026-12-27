@@ -4,8 +4,8 @@ use flake_updater_contracts::conditions::Conditions;
 use flake_updater_contracts::config::{Selection, TargetKind};
 use flake_updater_contracts::generations::{Generation, GenerationSet};
 use flake_updater_contracts::state::{
-    CleanupRun, LocalChanges, Operation, OperationKind, PendingBoot, SetupState, State, StatusInfo,
-    Target,
+    ActivationRecord, CleanupRun, LocalChanges, Operation, OperationKind, PendingBoot, SetupState,
+    State, StatusInfo, Target,
 };
 use flake_updater_contracts::status::{
     Action, Blocker, ButtonStyle, CleanupResult, Commit, Failure, FailureStage, Phase, Popup,
@@ -86,6 +86,7 @@ fn operation_with_kind(kind: OperationKind) -> Operation {
         roll_back_available: false,
         rolled_back: false,
         at_boot: false,
+        generation: None,
     }
 }
 
@@ -344,6 +345,7 @@ fn generations(numbers: &[u32]) -> GenerationSet {
             .map(|n| Generation {
                 number: *n,
                 toplevel: format!("/nix/store/gen-{n}"),
+                created: None,
             })
             .collect(),
         protected: vec![],
@@ -574,6 +576,7 @@ fn done_without_failed_units() {
             roll_back_id: None,
             recorded_id: None,
             at_boot: false,
+            generation: None,
         }),
         ..Default::default()
     };
@@ -612,6 +615,7 @@ fn done_with_failed_units_is_plural_and_offers_roll_back() {
         roll_back_id: None,
         recorded_id: None,
         at_boot: false,
+        generation: None,
     };
     let state = State {
         phase: Phase::Done,
@@ -670,6 +674,7 @@ fn done_rolled_back() {
             roll_back_id: None,
             recorded_id: None,
             at_boot: false,
+            generation: None,
         }),
         ..Default::default()
     };
@@ -733,6 +738,7 @@ fn failed_activate_offers_roll_back_when_available() {
             roll_back_id: None,
             recorded_id: None,
             at_boot: false,
+            generation: None,
         }),
         ..Default::default()
     };
@@ -775,6 +781,7 @@ fn failed_roll_back_does_not_offer_roll_back_again() {
             roll_back_id: None,
             recorded_id: None,
             at_boot: false,
+            generation: None,
         }),
         ..Default::default()
     };
@@ -1840,4 +1847,102 @@ fn every_button_has_a_short_non_empty_tooltip_across_phases_kinds_review_and_che
             }
         }
     }
+}
+
+fn state_offering_roll_back(numbers: &[u32], installed: &str) -> State {
+    State {
+        phase: Phase::Idle,
+        selection: Some(selection()),
+        relation: Relation::UpToDate,
+        generations: Some(generations(numbers)),
+        rollback: Some(Operation {
+            toplevel: Some(installed.to_string()),
+            roll_back_available: true,
+            ..operation_with_kind(OperationKind::Update)
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn roll_back_offers_a_choice_only_with_more_than_one_system_to_restore() {
+    let set = generations(&[1, 2, 3]);
+    let installed = set.generations[2].toplevel.clone();
+    let mut state = state_offering_roll_back(&[1, 2, 3], &installed);
+    state.activations = vec![ActivationRecord {
+        toplevel: set.generations[0].toplevel.clone(),
+        revision: "abc1234".to_string(),
+        tree: None,
+    }];
+    let status_info = info(TargetKind::Nixos, false);
+
+    let status = flake_updater_view::status(&state, &status_info);
+    let choices: Vec<_> = status
+        .roll_back_choices
+        .iter()
+        .map(|choice| (choice.action, choice.revision.as_deref()))
+        .collect();
+    assert_eq!(
+        choices,
+        vec![
+            (Action::RollBackTo(2), None),
+            (Action::RollBackTo(1), Some("abc1234")),
+        ]
+    );
+    let button = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::RollBack)
+        .unwrap();
+    assert!(button.tooltip.starts_with("Lets you choose"));
+
+    state.generations = Some(GenerationSet {
+        generations: set.generations[1..].to_vec(),
+        protected: Vec::new(),
+    });
+    let status = flake_updater_view::status(&state, &status_info);
+    assert!(status.roll_back_choices.is_empty());
+
+    state.generations = Some(set);
+    state.rollback = None;
+    let status = flake_updater_view::status(&state, &status_info);
+    assert!(status.roll_back_choices.is_empty());
+}
+
+#[test]
+fn a_restored_generation_is_named_in_every_phase() {
+    let mut state = state_offering_roll_back(&[1, 2, 3], "installed");
+    state.operation = Some(Operation {
+        generation: Some(41),
+        ..operation_with_kind(OperationKind::Update)
+    });
+    let status_info = info(TargetKind::Nixos, false);
+
+    state.phase = Phase::Activating;
+    let view = flake_updater_view::status(&state, &status_info).view;
+    assert_eq!(view.title, "Rolling back");
+    assert_eq!(view.message, "Restoring generation 41");
+
+    state.phase = Phase::Done;
+    let view = flake_updater_view::status(&state, &status_info).view;
+    assert_eq!(view.title, "Generation 41 restored");
+    assert!(view.buttons.iter().any(|b| b.action == Action::RollBack));
+
+    state.restart_required = true;
+    let view = flake_updater_view::status(&state, &status_info).view;
+    assert_eq!(view.title, "Restart to finish the roll back");
+
+    state.phase = Phase::Failed;
+    state.failure = Some(Failure {
+        stage: FailureStage::Activate,
+        message: "boom".to_string(),
+        log: Vec::new(),
+    });
+    let view = flake_updater_view::status(&state, &status_info).view;
+    assert_eq!(view.title, "Roll back failed");
+    assert_eq!(
+        view.buttons[0].tooltip,
+        "Tries to restore generation 41 again and asks for your password."
+    );
 }

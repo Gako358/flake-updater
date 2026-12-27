@@ -431,6 +431,7 @@ fn generations_reads_links_next_to_the_profile_and_marks_protected_toplevels() {
     let mut numbers: Vec<u32> = set.generations.iter().map(|g| g.number).collect();
     numbers.sort_unstable();
     assert_eq!(numbers, vec![1, 2]);
+    assert!(set.generations.iter().all(|g| g.created.is_some()));
 
     let v2_canonical = fs::canonicalize(&store_v2)
         .unwrap()

@@ -137,7 +137,7 @@ fn subtitle(entry: &HistoryEntry) -> String {
     format!("{} \u{b7} {}", format_time(entry.time), entry.revisions())
 }
 
-fn format_time(unix_time: i64) -> String {
+pub(crate) fn format_time(unix_time: i64) -> String {
     glib::DateTime::from_unix_local(unix_time)
         .ok()
         .and_then(|time| time.format("%d %b %H:%M").ok())

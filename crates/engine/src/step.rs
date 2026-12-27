@@ -109,6 +109,81 @@ fn operation_kind(state: &State) -> OperationKind {
         .unwrap_or_default()
 }
 
+fn restored_generation(state: &State) -> Option<u32> {
+    state
+        .operation
+        .as_ref()
+        .and_then(|operation| operation.generation)
+}
+
+/// The installed operation that a roll back undoes, when one is offered.
+fn roll_back_source(state: &State) -> Option<Operation> {
+    match state.phase {
+        // A retry that fails before authorization (or before activation)
+        // lands in authorize or activate, but an earlier attempt of the
+        // same operation may already have changed the profile;
+        // roll_back_available/recorded_id stay set either way, so both
+        // stages are accepted.
+        Phase::Failed => {
+            let stage = state.failure.as_ref().map(|failure| failure.stage);
+            state
+                .operation
+                .clone()
+                .filter(|operation| operation.roll_back_available)
+                .filter(|_| {
+                    matches!(
+                        stage,
+                        Some(FailureStage::Activate | FailureStage::Authorize)
+                    )
+                })
+        }
+        // From the resting phases and Done, the lasting offer (not the
+        // current operation) is what is rolled back.
+        Phase::Idle | Phase::Available | Phase::Blocked | Phase::Done => state.rollback.clone(),
+        _ => None,
+    }
+}
+
+/// An operation that installs the system of generation `number`, or `None`
+/// when that generation is gone or is what `source` installed.
+fn restore_operation(
+    state: &State,
+    ctx: &Context,
+    source: &Operation,
+    number: u32,
+) -> Option<Operation> {
+    let toplevel = state
+        .generations
+        .as_ref()?
+        .generations
+        .iter()
+        .find(|generation| generation.number == number)
+        .map(|generation| generation.toplevel.clone())
+        .filter(|toplevel| Some(toplevel) != source.toplevel.as_ref())?;
+    let known = state
+        .activations
+        .iter()
+        .rev()
+        .find(|record| record.toplevel == toplevel);
+    let target = Target {
+        revision: known
+            .map(|record| record.revision.clone())
+            .unwrap_or_default(),
+        commits: Vec::new(),
+        commits_total: 0,
+    };
+    let mut operation = Operation {
+        tree: known.and_then(|record| record.tree.clone()),
+        old_revision: Some(source.target.revision.clone()).filter(|revision| !revision.is_empty()),
+        previous_toplevel: source.toplevel.clone(),
+        toplevel: Some(toplevel),
+        generation: Some(number),
+        ..new_operation(state, ctx, OperationKind::Update, target)
+    };
+    operation.summary = Some(summary_or_fallback(&operation));
+    Some(operation)
+}
+
 fn resting_phase(state: &State) -> Phase {
     if state.relation != Relation::Behind || state.target.is_none() {
         Phase::Idle
@@ -159,6 +234,7 @@ fn new_operation(state: &State, ctx: &Context, kind: OperationKind, target: Targ
         roll_back_available: false,
         rolled_back: false,
         at_boot: false,
+        generation: None,
     }
 }
 
@@ -238,9 +314,17 @@ fn record_profile_change(
 }
 
 /// A copy of the finished operation becomes the lasting roll back offer,
-/// after its summary is complete.
+/// after its summary is complete. Restoring a chosen generation also undoes
+/// the update the previous offer stood for, so that is not offered again.
 fn set_rollback_offer(state: &mut State) {
     if let Some(operation) = state.operation.as_ref() {
+        if operation.generation.is_some()
+            && let Some(undone) = state.rollback.as_ref()
+            && undone.kind == OperationKind::Update
+            && undone.generation.is_none()
+        {
+            state.skipped_revision = Some(undone.target.revision.clone());
+        }
         state.rollback = Some(operation.clone());
     }
 }
@@ -270,7 +354,8 @@ fn summary_or_fallback(operation: &Operation) -> Summary {
     })
 }
 
-/// One `HistoryEntry` for a finished or failed update or switch.
+/// One `HistoryEntry` for a finished or failed update, switch or restore of
+/// a chosen generation.
 fn history_entry_for_operation(
     operation: &Operation,
     ctx: &Context,
@@ -278,6 +363,7 @@ fn history_entry_for_operation(
     error: Option<String>,
 ) -> HistoryEntry {
     let kind = match operation.kind {
+        _ if operation.generation.is_some() => HistoryKind::RollBack,
         OperationKind::Update => HistoryKind::Update,
         OperationKind::Switch => HistoryKind::Switch,
         OperationKind::Test => HistoryKind::Update,
@@ -420,6 +506,20 @@ fn notify_text(state: &State, ctx: &Context) -> (String, String) {
             "Update is waiting for your checkout".to_string(),
             "An update needs your attention.".to_string(),
         ),
+        Phase::Done if restored_generation(state).is_some() => {
+            let rolled_back = state
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.rolled_back);
+            let title = if rolled_back {
+                "Previous system restored"
+            } else if state.restart_required {
+                "Restart to finish the roll back"
+            } else {
+                "Generation restored"
+            };
+            (title.to_string(), "The roll back finished.".to_string())
+        }
         Phase::Done => match operation_kind(state) {
             OperationKind::Update => {
                 let rolled_back = state
@@ -466,8 +566,9 @@ fn notify_text(state: &State, ctx: &Context) -> (String, String) {
             }
         },
         Phase::Failed
-            if state.failure.as_ref().map(|failure| failure.stage)
-                == Some(FailureStage::RollBack) =>
+            if restored_generation(state).is_some()
+                || state.failure.as_ref().map(|failure| failure.stage)
+                    == Some(FailureStage::RollBack) =>
         {
             (
                 "Roll back failed".to_string(),
@@ -840,34 +941,10 @@ fn handle_invoke(
         }
         Action::Retry => handle_retry(state, ctx, action),
         Action::RollBack => {
-            match state.phase {
-                // A retry that fails before authorization (or before
-                // activation) lands in authorize or activate, but an
-                // earlier attempt of the same operation may already have
-                // changed the profile; roll_back_available/recorded_id
-                // stay set either way, so both stages are accepted.
-                Phase::Failed => {
-                    let available = matches!(
-                        state.failure.as_ref().map(|failure| failure.stage),
-                        Some(FailureStage::Activate) | Some(FailureStage::Authorize)
-                    ) && state
-                        .operation
-                        .as_ref()
-                        .is_some_and(|operation| operation.roll_back_available);
-                    if !available {
-                        return Err(InvalidAction(action));
-                    }
-                }
-                // From the resting phases and Done, the lasting offer (not
-                // the current operation) is what is rolled back.
-                Phase::Idle | Phase::Available | Phase::Blocked | Phase::Done => {
-                    let Some(rollback) = state.rollback.clone() else {
-                        return Err(InvalidAction(action));
-                    };
-                    state.operation = Some(rollback);
-                }
-                _ => return Err(InvalidAction(action)),
-            }
+            let Some(source) = roll_back_source(state) else {
+                return Err(InvalidAction(action));
+            };
+            state.operation = Some(source);
             // The helper's rollback.json is keyed by whichever activation
             // attempt actually recorded it (recorded_id), not necessarily
             // the current attempt's own ID.
@@ -892,6 +969,24 @@ fn handle_invoke(
                 operation_id: roll_back_id,
                 failed_operation_id,
             }])
+        }
+        Action::RollBackTo(number) => {
+            let Some(operation) = roll_back_source(state)
+                .and_then(|source| restore_operation(state, ctx, &source, number))
+            else {
+                return Err(InvalidAction(action));
+            };
+            let effect = Effect::Activate {
+                operation_id: operation.id.clone(),
+                toplevel: operation.toplevel.clone().unwrap_or_default(),
+                at_boot: false,
+            };
+            state.operation = Some(operation);
+            state.failure = None;
+            state.last_cleanup = None;
+            state.phase = Phase::Activating;
+            state.awaiting_password = ctx.kind == TargetKind::Nixos;
+            Ok(vec![effect])
         }
         Action::Restart => {
             if state.phase != Phase::Done || !state.restart_required {
@@ -1568,14 +1663,17 @@ fn finish_activation(
         let entry = history_entry_for_operation(operation, ctx, history_result, None);
         effects.push(Effect::RecordHistory(Box::new(entry)));
     }
-    push_activation(
-        state,
-        ActivationRecord {
-            toplevel,
-            revision,
-            tree,
-        },
-    );
+    // Only a restored generation can have an unknown revision.
+    if !revision.is_empty() || restored_generation(state).is_none() {
+        push_activation(
+            state,
+            ActivationRecord {
+                toplevel,
+                revision,
+                tree,
+            },
+        );
+    }
     enter_done(state, ctx, effects);
     effects.push(Effect::RemoveOutLink);
     effects.push(Effect::RestartDaemon);
@@ -1718,7 +1816,9 @@ fn handle_rolling_back_report(
             };
             // A local tree is not a commit to skip; only an update's
             // revision is.
-            if operation_kind(state) == OperationKind::Update {
+            if operation_kind(state) == OperationKind::Update
+                && restored_generation(state).is_none()
+            {
                 state.skipped_revision = Some(undone_revision);
             }
             // The profile now points at the system from before the

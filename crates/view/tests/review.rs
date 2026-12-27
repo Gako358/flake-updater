@@ -79,6 +79,7 @@ fn update_operation() -> Operation {
         roll_back_available: false,
         rolled_back: false,
         at_boot: false,
+        generation: None,
     }
 }
 
@@ -134,6 +135,7 @@ fn generations(numbers: &[u32]) -> GenerationSet {
             .map(|n| Generation {
                 number: *n,
                 toplevel: format!("/nix/store/gen-{n}"),
+                created: None,
             })
             .collect(),
         protected: vec![],

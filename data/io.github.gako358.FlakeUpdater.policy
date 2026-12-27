@@ -7,7 +7,7 @@
 
   <action id="io.github.gako358.FlakeUpdater.activate">
     <description>Install a system update</description>
-    <message>Authentication is required to install the system update $(system)</message>
+    <message>Authentication is required to install the system $(system)</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

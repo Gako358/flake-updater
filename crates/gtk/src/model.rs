@@ -856,6 +856,7 @@ mod tests {
             setup: None,
             cleanup: None,
             generations_total: None,
+            roll_back_choices: Vec::new(),
             last_cleanup: None,
         }
     }

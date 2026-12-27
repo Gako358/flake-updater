@@ -94,7 +94,11 @@ pub fn generations(paths: &SystemPaths, kind: TargetKind) -> Result<GenerationSe
             continue;
         };
         if let Ok(toplevel) = canonical_string(&entry.path()) {
-            generations.push(Generation { number, toplevel });
+            generations.push(Generation {
+                number,
+                toplevel,
+                created: link_time(&entry.path()),
+            });
         }
     }
 
@@ -166,7 +170,11 @@ pub fn built_at(paths: &SystemPaths, kind: TargetKind) -> Option<i64> {
     } else {
         profile.parent()?.join(link_target)
     };
-    let modified = fs::symlink_metadata(&link_path).ok()?.modified().ok()?;
+    link_time(&link_path)
+}
+
+fn link_time(link: &Path) -> Option<i64> {
+    let modified = fs::symlink_metadata(link).ok()?.modified().ok()?;
     let seconds = modified
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?

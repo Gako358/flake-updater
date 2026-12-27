@@ -70,6 +70,7 @@ fn operation() -> Operation {
         roll_back_available: false,
         rolled_back: false,
         at_boot: false,
+        generation: None,
     }
 }
 
@@ -1531,6 +1532,7 @@ fn generations_read_sets_generations_in_any_phase() {
         generations: vec![Generation {
             number: 1,
             toplevel: "/nix/store/a".to_string(),
+            created: None,
         }],
         protected: Vec::new(),
     };

@@ -748,12 +748,33 @@ impl Ui {
                 let action = self.0.cleanup.borrow().update_action();
                 self.invoke(action);
             }
+            ButtonAction::Daemon(Action::RollBack) => self.roll_back(),
             ButtonAction::Daemon(action) => self.invoke(action),
             ButtonAction::ShowSummary => {
                 self.0.show_summary.set(!self.0.show_summary.get());
                 self.render();
             }
         }
+    }
+
+    fn roll_back(&self) {
+        let choices = self
+            .0
+            .status
+            .borrow()
+            .as_ref()
+            .map(|status| status.roll_back_choices.clone())
+            .unwrap_or_default();
+        if choices.is_empty() {
+            self.invoke(Action::RollBack);
+            return;
+        }
+        let ui = self.clone();
+        crate::roll_back::present(
+            self.0.window.upcast_ref::<gtk::Widget>(),
+            &choices,
+            move |action| ui.invoke(action),
+        );
     }
 
     fn invoke(&self, action: Action) {

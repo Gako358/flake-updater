@@ -7,6 +7,9 @@ pub const MAX_KEEP: u32 = 99;
 pub struct Generation {
     pub number: u32,
     pub toplevel: String,
+    /// Unix time the generation was made, when known.
+    #[serde(default)]
+    pub created: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -16,6 +19,20 @@ pub struct GenerationSet {
 }
 
 impl GenerationSet {
+    /// Newest first, without `installed`, and only the newest generation of
+    /// each system: a restored system gets a new generation of its own.
+    pub fn restorable(&self, installed: Option<&str>) -> Vec<&Generation> {
+        let mut generations: Vec<&Generation> = self
+            .generations
+            .iter()
+            .filter(|generation| Some(generation.toplevel.as_str()) != installed)
+            .collect();
+        generations.sort_unstable_by_key(|generation| std::cmp::Reverse(generation.number));
+        let mut seen = std::collections::HashSet::new();
+        generations.retain(|generation| seen.insert(generation.toplevel.as_str()));
+        generations
+    }
+
     /// Ascending generation numbers that are neither among the newest `keep`
     /// generations nor pointing at a protected toplevel.
     pub fn removable(&self, keep: u32) -> Vec<u32> {
@@ -47,7 +64,28 @@ mod tests {
         Generation {
             number,
             toplevel: toplevel.to_string(),
+            created: None,
         }
+    }
+
+    #[test]
+    fn restorable_is_newest_first_without_the_installed_system_or_repeats() {
+        let set = GenerationSet {
+            generations: vec![
+                generation(1, "a"),
+                generation(3, "c"),
+                generation(2, "b"),
+                generation(4, "a"),
+                generation(5, "c"),
+            ],
+            protected: Vec::new(),
+        };
+        let numbers: Vec<u32> = set
+            .restorable(Some("c"))
+            .iter()
+            .map(|generation| generation.number)
+            .collect();
+        assert_eq!(numbers, vec![4, 2]);
     }
 
     #[test]

@@ -340,6 +340,13 @@ function revisions(summary) {
     return shortRevision(oldRevision) + " -> " + shortRevision(newRevision)
 }
 
+function choiceLine(choice) {
+    var parts = []
+    if (choice.created) parts.push(formatHistoryDate(choice.created))
+    if (choice.revision) parts.push(shortRevision(choice.revision))
+    return parts.join(" \u00b7 ")
+}
+
 function formatHistoryDate(time) {
     var date = new Date(time * 1000)
     var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]

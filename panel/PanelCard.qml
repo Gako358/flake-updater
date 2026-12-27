@@ -10,7 +10,10 @@ Rectangle {
     property bool historyFailed: false
     property int maxListHeight: 240
     property string page: "main"
-    readonly property bool scrollHovered: root.page === "history" ? historyPageItem.hovered : summaryView.hovered
+    readonly property bool scrollHovered: root.page === "history" ? historyPageItem.hovered
+        : root.page === "roll-back" ? rollBackPage.hovered
+        : summaryView.hovered
+    readonly property var rollBackChoices: (root.status && root.status.roll_back_choices) || []
 
     signal invoke(string action)
     signal choose(string path, string configuration)
@@ -48,6 +51,18 @@ Rectangle {
             root.showingSummary = false
         }
         root.lastPopup = popup
+    }
+
+    onRollBackChoicesChanged: {
+        if (root.page === "roll-back" && root.rollBackChoices.length === 0) root.page = "main"
+    }
+
+    function activateAction(action) {
+        if (action === "roll-back" && root.rollBackChoices.length > 0) {
+            root.page = "roll-back"
+            return
+        }
+        root.invoke(root.mappedAction(action))
     }
 
     function mappedAction(action) {
@@ -110,13 +125,13 @@ Rectangle {
                 anchors.top: parent.top
                 anchors.right: closeButton.left
                 anchors.rightMargin: 4
-                name: root.page === "history" ? "Back" : "History"
-                icon: root.page === "history" ? "back" : "history"
-                tooltip: root.page === "history"
+                name: root.page !== "main" ? "Back" : "History"
+                icon: root.page !== "main" ? "back" : "history"
+                tooltip: root.page !== "main"
                     ? "Returns to the update page."
                     : "Shows up to 50 recent updates, switches and roll backs."
                 onActivated: {
-                    if (root.page === "history") {
+                    if (root.page !== "main") {
                         root.page = "main"
                     } else {
                         root.page = "history"
@@ -225,8 +240,20 @@ Rectangle {
                 buttons: root.view ? root.view.buttons : []
                 phase: root.status ? root.status.phase : ""
                 showSummaryButton: root.showSummaryButtonVisible
-                onActivated: action => root.invoke(root.mappedAction(action))
+                onActivated: action => root.activateAction(action)
                 onSummaryToggled: root.showingSummary = !root.showingSummary
+            }
+        }
+
+        RollBackPage {
+            id: rollBackPage
+            width: content.width
+            visible: root.page === "roll-back"
+            choices: root.rollBackChoices
+            maxListHeight: root.maxListHeight
+            onChosen: action => {
+                root.page = "main"
+                root.invoke(action)
             }
         }
 

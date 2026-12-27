@@ -179,6 +179,15 @@ pub struct Cleanup {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RollBackChoice {
+    pub action: Action,
+    pub generation: u32,
+    pub created: Option<i64>,
+    pub revision: Option<String>,
+    pub tooltip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub old_revision: Option<String>,
     pub new_revision: String,
@@ -192,7 +201,7 @@ pub struct Summary {
 
 /// Strings: check setup update test switch later-1h later-4h later-tomorrow cancel retry
 /// roll-back restart show hide close clean-<N> update-clean-<N> skip-clean install
-/// install-at-boot. N is 2 to 99 without leading zeros.
+/// install-at-boot roll-back-<G>. N is 2 to 99 and G a generation number, without leading zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Action {
@@ -207,6 +216,7 @@ pub enum Action {
     Cancel,
     Retry,
     RollBack,
+    RollBackTo(u32),
     Restart,
     Show,
     Hide,
@@ -232,6 +242,7 @@ impl std::fmt::Display for Action {
             Action::Cancel => f.write_str("cancel"),
             Action::Retry => f.write_str("retry"),
             Action::RollBack => f.write_str("roll-back"),
+            Action::RollBackTo(generation) => write!(f, "roll-back-{generation}"),
             Action::Restart => f.write_str("restart"),
             Action::Show => f.write_str("show"),
             Action::Hide => f.write_str("hide"),
@@ -245,11 +256,16 @@ impl std::fmt::Display for Action {
     }
 }
 
-fn parse_keep(text: &str) -> Result<u32, String> {
-    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
-        return Err(format!("invalid keep: {text}"));
+fn parse_number(text: &str) -> Result<u32, String> {
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits || (text.len() > 1 && text.starts_with('0')) {
+        return Err(format!("invalid number: {text}"));
     }
-    let value: u32 = text.parse().map_err(|_| format!("invalid keep: {text}"))?;
+    text.parse().map_err(|_| format!("invalid number: {text}"))
+}
+
+fn parse_keep(text: &str) -> Result<u32, String> {
+    let value = parse_number(text)?;
     if !(2..=99).contains(&value) {
         return Err(format!("keep out of range: {value}"));
     }
@@ -284,6 +300,8 @@ impl std::str::FromStr for Action {
                     parse_keep(keep).map(Action::UpdateClean)
                 } else if let Some(keep) = value.strip_prefix("clean-") {
                     parse_keep(keep).map(Action::Clean)
+                } else if let Some(generation) = value.strip_prefix("roll-back-") {
+                    parse_number(generation).map(Action::RollBackTo)
                 } else {
                     Err(format!("unknown action: {value}"))
                 }
@@ -359,6 +377,10 @@ pub struct Status {
     pub setup: Option<Setup>,
     pub cleanup: Option<Cleanup>,
     pub generations_total: Option<u32>,
+    /// Newest first. Empty when `roll-back` has only one system to restore,
+    /// or is not offered.
+    #[serde(default)]
+    pub roll_back_choices: Vec<RollBackChoice>,
     pub last_cleanup: Option<CleanupResult>,
 }
 
@@ -380,6 +402,7 @@ mod tests {
             Action::Cancel,
             Action::Retry,
             Action::RollBack,
+            Action::RollBackTo(41),
             Action::Restart,
             Action::Show,
             Action::Hide,
@@ -412,6 +435,9 @@ mod tests {
         assert!("clean-100".parse::<Action>().is_err());
         assert!("clean-".parse::<Action>().is_err());
         assert!("bogus".parse::<Action>().is_err());
+        assert!("roll-back-".parse::<Action>().is_err());
+        assert!("roll-back-041".parse::<Action>().is_err());
+        assert!("roll-back-+1".parse::<Action>().is_err());
     }
 
     #[test]
@@ -453,6 +479,7 @@ mod tests {
             setup: None,
             cleanup: None,
             generations_total: None,
+            roll_back_choices: Vec::new(),
             last_cleanup: None,
         };
         let json = serde_json::to_string(&status).unwrap();

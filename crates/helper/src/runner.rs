@@ -1032,6 +1032,7 @@ pub(crate) fn read_generation_set(tools: &Tools) -> Result<GenerationSet, String
                 generations.push(Generation {
                     number,
                     toplevel: target.to_string(),
+                    created: None,
                 });
             }
         }

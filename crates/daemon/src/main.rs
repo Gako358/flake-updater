@@ -1640,6 +1640,7 @@ mod tests {
             kind: flake_updater_contracts::state::OperationKind::Update,
             tree: None,
             at_boot: false,
+            generation: None,
             target: flake_updater_contracts::state::Target {
                 revision: "deadbeef".to_string(),
                 commits: Vec::new(),

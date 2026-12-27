@@ -7,7 +7,7 @@ use flake_updater_contracts::config::TargetKind;
 use flake_updater_contracts::state::{OperationKind, SetupState, State, StatusInfo};
 use flake_updater_contracts::status::{
     Action, Button, ButtonStyle, Cleanup, CleanupChoice, FailureStage, Phase, Relation,
-    STATUS_SCHEMA, Setup, SetupChoice, SetupInput, Status, View,
+    RollBackChoice, STATUS_SCHEMA, Setup, SetupChoice, SetupInput, Status, View,
 };
 
 pub fn status(state: &State, info: &StatusInfo) -> Status {
@@ -45,6 +45,17 @@ pub fn status(state: &State, info: &StatusInfo) -> Status {
         .any(|button| button.action == Action::Restart);
     for button in &mut view.buttons {
         button.tooltip = text::button_tooltip(button.action, state, info, offers_restart);
+    }
+    let mut roll_back_choices = Vec::new();
+    if let Some(button) = view
+        .buttons
+        .iter_mut()
+        .find(|button| button.action == Action::RollBack)
+    {
+        roll_back_choices = build_roll_back_choices(state, info);
+        if !roll_back_choices.is_empty() {
+            button.tooltip = text::CHOOSE_GENERATION_TOOLTIP.to_string();
+        }
     }
     let phase = if state.ready {
         Phase::Ready
@@ -92,8 +103,46 @@ pub fn status(state: &State, info: &StatusInfo) -> Status {
             .generations
             .as_ref()
             .map(|generations| generations.generations.len() as u32),
+        roll_back_choices,
         last_cleanup: state.last_cleanup.clone(),
     }
+}
+
+/// Empty unless there is more than one system to choose from.
+fn build_roll_back_choices(state: &State, info: &StatusInfo) -> Vec<RollBackChoice> {
+    let source = if state.phase == Phase::Failed {
+        state.operation.as_ref()
+    } else {
+        state.rollback.as_ref()
+    };
+    let installed = source.and_then(|operation| operation.toplevel.as_deref());
+    let restorable = state
+        .generations
+        .as_ref()
+        .map(|set| set.restorable(installed))
+        .unwrap_or_default();
+    if restorable.len() < 2 {
+        return Vec::new();
+    }
+    restorable
+        .into_iter()
+        .map(|generation| {
+            let action = Action::RollBackTo(generation.number);
+            RollBackChoice {
+                action,
+                generation: generation.number,
+                created: generation.created,
+                revision: state
+                    .activations
+                    .iter()
+                    .rev()
+                    .find(|record| record.toplevel == generation.toplevel)
+                    .map(|record| record.revision.clone())
+                    .filter(|revision| !revision.is_empty()),
+                tooltip: text::button_tooltip(action, state, info, false),
+            }
+        })
+        .collect()
 }
 
 fn button(action: Action, label: &str, style: ButtonStyle) -> Button {
@@ -432,19 +481,24 @@ fn updating_view(state: &State, building: bool) -> View {
 }
 
 fn activating_view(state: &State) -> View {
+    let generation = text::restored_generation(state);
     let message = if state.awaiting_password {
-        "Waiting for your password"
+        "Waiting for your password".to_string()
+    } else if let Some(generation) = generation {
+        format!("Restoring generation {generation}")
     } else {
-        "Switching to the new system"
+        "Switching to the new system".to_string()
     };
-    let title = if text::operation_kind(state) == OperationKind::Switch {
+    let title = if generation.is_some() {
+        "Rolling back"
+    } else if text::operation_kind(state) == OperationKind::Switch {
         "Switching to your changes"
     } else {
         "Updating"
     };
     View {
         title: title.to_string(),
-        message: message.to_string(),
+        message,
         details: vec![],
         progress: None,
         buttons: vec![],
@@ -468,6 +522,7 @@ fn done_view(state: &State) -> View {
         .map(|operation| operation.rolled_back)
         .unwrap_or(false);
     let is_switch = text::operation_kind(state) == OperationKind::Switch;
+    let generation = text::restored_generation(state);
 
     if rolled_back {
         if state.restart_required {
@@ -482,7 +537,9 @@ fn done_view(state: &State) -> View {
                 ],
             };
         }
-        let message = if is_switch {
+        let message = if let Some(generation) = generation {
+            format!("Generation {generation} is no longer installed.")
+        } else if is_switch {
             "Your local changes are no longer installed.".to_string()
         } else {
             "This update will not be offered again.".to_string()
@@ -517,7 +574,9 @@ fn done_view(state: &State) -> View {
     }
 
     if state.restart_required {
-        let message = if state.pending_boot.is_some() {
+        let message = if let Some(generation) = generation {
+            format!("Generation {generation} is fully in use after a restart.")
+        } else if state.pending_boot.is_some() {
             if is_switch {
                 "The changes take effect after a restart.".to_string()
             } else {
@@ -526,7 +585,9 @@ fn done_view(state: &State) -> View {
         } else {
             "The new kernel is used after a restart.".to_string()
         };
-        let title = if is_switch {
+        let title = if generation.is_some() {
+            "Restart to finish the roll back"
+        } else if is_switch {
             "Restart to finish the switch"
         } else {
             "Restart to finish the update"
@@ -553,9 +614,16 @@ fn done_view(state: &State) -> View {
         .unwrap_or(0);
     let message = if failed_units > 0 {
         format!(
-            "Installed, but {failed_units} {} failed.",
+            "{}, but {failed_units} {} failed.",
+            if generation.is_some() {
+                "Restored"
+            } else {
+                "Installed"
+            },
             text::plural_word(failed_units, "service")
         )
+    } else if generation.is_some() {
+        "The system you chose is installed again.".to_string()
     } else if is_switch {
         "The system now runs your local changes.".to_string()
     } else {
@@ -563,13 +631,15 @@ fn done_view(state: &State) -> View {
     };
     let mut buttons = vec![button(Action::Close, "Close", ButtonStyle::Primary)];
     append_roll_back(&mut buttons, state);
-    let title = if is_switch {
-        "Changes installed"
+    let title = if let Some(generation) = generation {
+        format!("Generation {generation} restored")
+    } else if is_switch {
+        "Changes installed".to_string()
     } else {
-        "Update installed"
+        "Update installed".to_string()
     };
     View {
-        title: title.to_string(),
+        title,
         message,
         details: vec![],
         progress: None,
@@ -579,6 +649,7 @@ fn done_view(state: &State) -> View {
 
 fn failed_view(state: &State) -> View {
     let default_title = match text::operation_kind(state) {
+        _ if text::restored_generation(state).is_some() => "Roll back failed",
         OperationKind::Test => "Test failed",
         OperationKind::Switch => "Switch failed",
         OperationKind::Update => "Update failed",

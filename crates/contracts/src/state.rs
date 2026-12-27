@@ -50,6 +50,10 @@ pub struct Operation {
     pub rolled_back: bool,
     #[serde(default)]
     pub at_boot: bool,
+    /// Set when this operation restores a chosen generation. Not an
+    /// `OperationKind`, which the older daemon in that generation could not read.
+    #[serde(default)]
+    pub generation: Option<u32>,
 }
 
 /// Newest last, max 20.
@@ -383,6 +387,7 @@ mod tests {
             roll_back_available: false,
             rolled_back: false,
             at_boot: false,
+            generation: None,
         }
     }
 

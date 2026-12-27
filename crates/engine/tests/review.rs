@@ -79,6 +79,7 @@ fn update_operation() -> Operation {
         roll_back_available: false,
         rolled_back: false,
         at_boot: false,
+        generation: None,
     }
 }
 

@@ -401,6 +401,7 @@ fn generation_set(profile: &Path, protected: Vec<String>) -> GenerationSet {
             Some(Generation {
                 number,
                 toplevel: resolve_link(&link, target).display().to_string(),
+                created: None,
             })
         })
         .collect();

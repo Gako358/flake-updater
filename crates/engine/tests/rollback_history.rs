@@ -2,10 +2,11 @@ use flake_updater_contracts::activation::{
     ActivationKind, ActivationOutcome, ActivationReport, ActivationState,
 };
 use flake_updater_contracts::config::{Selection, TargetKind, Ui};
+use flake_updater_contracts::generations::{Generation, GenerationSet};
 use flake_updater_contracts::history::{HistoryEntry, HistoryKind, HistoryResult, reversed};
 use flake_updater_contracts::state::{
-    BuildFailure, BuildOutcome, CleanupRun, Context, Effect, Event, Fullscreen, LocalSource,
-    Operation, OperationKind, State, Target,
+    ActivationRecord, BuildFailure, BuildOutcome, CleanupRun, Context, Effect, Event, Fullscreen,
+    LocalSource, Operation, OperationKind, State, Target,
 };
 use flake_updater_contracts::status::{Action, Failure, FailureStage, Phase, Popup, Summary};
 use flake_updater_engine::step;
@@ -67,6 +68,7 @@ fn operation() -> Operation {
         roll_back_available: false,
         rolled_back: false,
         at_boot: false,
+        generation: None,
     }
 }
 
@@ -1022,4 +1024,155 @@ fn a_refused_password_records_no_history_entry() {
     )
     .unwrap();
     assert!(history_entries(&effects).is_empty());
+}
+
+// --- Restoring a chosen generation ----------------------------------------
+
+/// Generations 1 to 3 with the offer's system (`abc123`) installed as 3.
+fn state_with_generations() -> State {
+    let generation = |number, toplevel: &str| Generation {
+        number,
+        toplevel: toplevel.to_string(),
+        created: None,
+    };
+    State {
+        phase: Phase::Idle,
+        rollback: Some(rollback_op()),
+        generations: Some(GenerationSet {
+            generations: vec![
+                generation(1, "/nix/store/first"),
+                generation(2, "/nix/store/second"),
+                generation(3, "/nix/store/new-system"),
+            ],
+            protected: Vec::new(),
+        }),
+        activations: vec![ActivationRecord {
+            toplevel: "/nix/store/first".to_string(),
+            revision: "first-rev".to_string(),
+            tree: None,
+        }],
+        ..base_state()
+    }
+}
+
+fn restore_reported(state: &mut State, outcome: ActivationOutcome) -> Vec<Effect> {
+    let mut report = activation_report(outcome, true);
+    report.operation_id = "fresh-1".to_string();
+    step(
+        state,
+        Event::ActivationReported {
+            report: Some(report),
+            current_toplevel: String::new(),
+            restart_required: false,
+        },
+        &ctx(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_chosen_generation_is_restored_and_the_undone_update_is_skipped() {
+    let mut state = state_with_generations();
+    let effects = step(&mut state, Event::Invoke(Action::RollBackTo(1)), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Activating);
+    assert!(state.awaiting_password);
+    assert_eq!(
+        effects,
+        vec![Effect::Activate {
+            operation_id: "fresh-1".to_string(),
+            toplevel: "/nix/store/first".to_string(),
+            at_boot: false,
+        }]
+    );
+
+    let effects = restore_reported(&mut state, ActivationOutcome::Switched);
+    assert_eq!(state.phase, Phase::Done);
+    assert_eq!(state.skipped_revision, Some("abc123".to_string()));
+    let entries = history_entries(&effects);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, HistoryKind::RollBack);
+    assert_eq!(entries[0].result, HistoryResult::Installed);
+    assert_eq!(entries[0].summary.old_revision, Some("abc123".to_string()));
+    assert_eq!(entries[0].summary.new_revision, "first-rev");
+}
+
+#[test]
+fn another_generation_can_be_chosen_after_a_restore() {
+    let mut state = state_with_generations();
+    step(&mut state, Event::Invoke(Action::RollBackTo(1)), &ctx()).unwrap();
+    restore_reported(&mut state, ActivationOutcome::Switched);
+
+    step(&mut state, Event::Invoke(Action::RollBackTo(2)), &ctx()).unwrap();
+    restore_reported(&mut state, ActivationOutcome::Switched);
+    assert_eq!(
+        state.rollback.as_ref().unwrap().toplevel.as_deref(),
+        Some("/nix/store/second")
+    );
+    assert_eq!(state.skipped_revision, Some("abc123".to_string()));
+}
+
+#[test]
+fn undoing_a_restore_keeps_the_skipped_update() {
+    let mut state = state_with_generations();
+    step(&mut state, Event::Invoke(Action::RollBackTo(1)), &ctx()).unwrap();
+    restore_reported(&mut state, ActivationOutcome::Switched);
+    step(&mut state, Event::Invoke(Action::RollBack), &ctx()).unwrap();
+    restore_reported(&mut state, ActivationOutcome::Switched);
+    assert_eq!(state.skipped_revision, Some("abc123".to_string()));
+}
+
+#[test]
+fn a_generation_with_an_unknown_revision_leaves_no_activation_record() {
+    let mut state = state_with_generations();
+    let before = state.activations.clone();
+    step(&mut state, Event::Invoke(Action::RollBackTo(2)), &ctx()).unwrap();
+    restore_reported(&mut state, ActivationOutcome::NextBoot);
+    assert_eq!(state.activations, before);
+    assert!(state.restart_required);
+}
+
+#[test]
+fn a_missing_or_installed_generation_or_no_offer_is_invalid() {
+    for number in [3, 9] {
+        let mut state = state_with_generations();
+        let before = state.clone();
+        let event = Event::Invoke(Action::RollBackTo(number));
+        assert!(step(&mut state, event, &ctx()).is_err());
+        assert_eq!(state, before);
+    }
+    let mut state = state_with_generations();
+    state.rollback = None;
+    assert!(step(&mut state, Event::Invoke(Action::RollBackTo(1)), &ctx()).is_err());
+}
+
+#[test]
+fn a_failed_restore_can_be_retried_and_still_skips_the_undone_update() {
+    let mut state = state_with_generations();
+    step(&mut state, Event::Invoke(Action::RollBackTo(1)), &ctx()).unwrap();
+    let effects = restore_reported(&mut state, ActivationOutcome::Failed);
+    assert_eq!(state.phase, Phase::Failed);
+    assert_eq!(history_entries(&effects)[0].kind, HistoryKind::RollBack);
+
+    let effects = step(&mut state, Event::Invoke(Action::Retry), &ctx()).unwrap();
+    assert!(matches!(
+        &effects[..],
+        [Effect::Activate { toplevel, .. }] if toplevel == "/nix/store/first"
+    ));
+    restore_reported(&mut state, ActivationOutcome::Switched);
+    assert_eq!(state.skipped_revision, Some("abc123".to_string()));
+}
+
+#[test]
+fn a_generation_can_be_chosen_after_a_failed_install() {
+    let mut state = state_with_generations();
+    state.phase = Phase::Failed;
+    state.operation = state.rollback.clone();
+    state.failure = Some(Failure {
+        stage: FailureStage::Activate,
+        message: "boom".to_string(),
+        log: Vec::new(),
+    });
+    step(&mut state, Event::Invoke(Action::RollBackTo(2)), &ctx()).unwrap();
+    assert_eq!(state.phase, Phase::Activating);
+    assert_eq!(state.failure, None);
 }

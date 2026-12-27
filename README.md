@@ -214,11 +214,11 @@ If the update succeeds, a summary popup shows:
 
 If the kernel, initrd or kernel modules changed, you can "Restart now" or "Later". With switch inhibitors (services that must keep running), the popup says the update takes effect after a restart.
 
-If anything went wrong, an error message appears with "Retry" and "Roll back". Retry attempts the same update again. Roll back restores the previous system.
+If anything went wrong, an error message appears with "Retry" and "Roll back". Retry attempts the same update again. Roll back restores the previous system, or a generation you choose.
 
 ### Roll back
 
-"Roll back" appears after every successful update or local switch that installed something, and stays available: it survives closing the popup, a passed test, starting another update, a daemon restart, and a reboot. It goes one step back only, to the system you had before. The offer ends when the next update or switch is installed, after a roll back, or when the system was changed another way, for example by running `nixos-rebuild` or `home-manager switch` yourself. A roll back that needs a restart offers "Restart now" or "Later".
+"Roll back" appears after every successful update or local switch that installed something, and stays available: it survives closing the popup, a passed test, starting another update, a daemon restart, and a reboot. When only the system you had before can be restored, it is restored at once. When there are more generations, you first choose which one, newest first, with its date and commit when known. Restoring a chosen generation keeps "Roll back" available, so you can choose another one. The undone update is not offered again. The offer moves to the next update or switch when one is installed, and ends after a roll back without a choice, or when the system was changed another way, for example by running `nixos-rebuild` or `home-manager switch` yourself. A roll back that needs a restart offers "Restart now" or "Later".
 
 ### History
 
@@ -230,7 +230,7 @@ If anything went wrong, an error message appears with "Retry" and "Roll back". R
 flake-updater daemon                    Run the daemon
 flake-updater status [--json]           View current status or JSON
 flake-updater watch --json              Stream status changes as JSON (survives daemon restart)
-flake-updater invoke <action>           Trigger any action
+flake-updater invoke <action>           Trigger any action (roll-back restores the previous system, roll-back-N generation N)
 flake-updater check                     Check for updates (same as invoke check)
 flake-updater update                    Start an update (same as invoke update)
 flake-updater test                      Test local changes (same as invoke test)
@@ -395,7 +395,7 @@ Cleanup removed the generations, but switch-to-configuration boot failed. The ge
 
 ### Rollback does not work
 
-Roll back sets the profile back to the system from before the update and switches to it. On NixOS it needs your password; on Home Manager it acts at once, since there is no password prompt, so going back from an unwanted roll back there means running `home-manager switch` yourself. The helper itself checks that the system was not changed another way, both before asking for the password and again when it runs. If that check fails, or the rollback record is missing or corrupted (for example after the root partition was wiped), "Roll back" says it is no longer available and nothing is changed. Rebuilding your system from your flake is the fallback.
+Roll back sets the profile back to the system from before the update, or to the generation you chose, and switches to it. On NixOS it needs your password; on Home Manager it acts at once, since there is no password prompt, so going back from an unwanted roll back there means running `home-manager switch` yourself. The helper itself checks that the system was not changed another way, both before asking for the password and again when it runs. If that check fails, or the rollback record is missing or corrupted (for example after the root partition was wiped), "Roll back" says it is no longer available and nothing is changed. Rebuilding your system from your flake is the fallback.
 
 ## License
 

@@ -6,6 +6,8 @@ pub const NO_AGENT_REFUSAL: &str = "No password dialog is available in this sess
 pub const PASSWORD_NEEDED_MESSAGE: &str =
     "No password dialog is running in this session. Choose Continue and type your password here.";
 pub const UNKNOWN_REVISION_MESSAGE: &str = "The running system matches no known commit. Install the newest version once, and new commits are found from then on. Changes that are not on the remote are replaced.";
+pub const CHOOSE_GENERATION_TOOLTIP: &str =
+    "Lets you choose which generation to restore. Nothing is changed until you choose one.";
 pub const METERED_DETAIL: &str = "Metered connection.";
 
 pub fn battery_detail(percent: Option<u8>) -> String {
@@ -155,16 +157,22 @@ pub(crate) fn operation_kind(state: &State) -> OperationKind {
         .unwrap_or_default()
 }
 
-fn roll_back_kind(state: &State) -> OperationKind {
-    if state.phase == Phase::Failed {
-        operation_kind(state)
+pub(crate) fn restored_generation(state: &State) -> Option<u32> {
+    state
+        .operation
+        .as_ref()
+        .and_then(|operation| operation.generation)
+}
+
+fn roll_back_undoes_update(state: &State) -> bool {
+    let undone = if state.phase == Phase::Failed {
+        state.operation.as_ref()
     } else {
-        state
-            .rollback
-            .as_ref()
-            .map(|operation| operation.kind)
-            .unwrap_or_default()
-    }
+        state.rollback.as_ref()
+    };
+    undone.is_none_or(|operation| {
+        operation.kind == OperationKind::Update && operation.generation.is_none()
+    })
 }
 
 fn retry_tooltip(state: &State, info: &StatusInfo) -> String {
@@ -205,7 +213,16 @@ fn retry_tooltip(state: &State, info: &StatusInfo) -> String {
                 .operation
                 .as_ref()
                 .is_some_and(|operation| operation.at_boot);
-            if at_boot {
+            if let Some(generation) = restored_generation(state) {
+                match info.kind {
+                    TargetKind::Nixos => format!(
+                        "Tries to restore generation {generation} again and asks for your password."
+                    ),
+                    TargetKind::HomeManager => {
+                        format!("Tries to restore generation {generation} again.")
+                    }
+                }
+            } else if at_boot {
                 "Tries again to install the new version for the next restart. Asks for your password."
                     .to_string()
             } else {
@@ -366,19 +383,27 @@ pub fn button_tooltip(
                 "Closes this window.".to_string()
             }
         }
-        Action::RollBack => match (roll_back_kind(state), info.kind) {
-            (OperationKind::Update, TargetKind::Nixos) => {
+        Action::RollBack => match (roll_back_undoes_update(state), info.kind) {
+            (true, TargetKind::Nixos) => {
                 "Restores the previous system and asks for your password. The undone update is not offered again."
                     .to_string()
             }
-            (OperationKind::Update, TargetKind::HomeManager) => {
+            (true, TargetKind::HomeManager) => {
                 "Restores the previous system right away. The undone update is not offered again."
                     .to_string()
             }
-            (_, TargetKind::Nixos) => {
+            (false, TargetKind::Nixos) => {
                 "Restores the previous system and asks for your password.".to_string()
             }
-            (_, TargetKind::HomeManager) => "Restores the previous system right away.".to_string(),
+            (false, TargetKind::HomeManager) => {
+                "Restores the previous system right away.".to_string()
+            }
+        },
+        Action::RollBackTo(generation) => match info.kind {
+            TargetKind::Nixos => {
+                format!("Restores generation {generation} and asks for your password.")
+            }
+            TargetKind::HomeManager => format!("Restores generation {generation} right away."),
         },
         Action::SkipClean => {
             if info.review {
