@@ -5,10 +5,17 @@ Item {
 
     property string label: ""
     property string styleName: "normal"
+    property string tooltip: ""
+    property string unavailableReason: ""
 
     signal activated()
 
     Theme { id: theme }
+
+    readonly property string effectiveReason: root.enabled ? "" : root.unavailableReason
+    Accessible.description: root.tooltip.length === 0 ? ""
+        : root.effectiveReason.length > 0 ? root.tooltip + "\n" + root.effectiveReason
+        : root.tooltip
 
     readonly property bool isPrimary: root.styleName === "primary"
     readonly property bool isDestructive: root.styleName === "destructive"
@@ -67,9 +74,30 @@ Item {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: root.activated()
+        onClicked: {
+            tooltipBubble.dismiss()
+            root.activated()
+        }
     }
 
-    Keys.onReturnPressed: root.activated()
-    Keys.onSpacePressed: root.activated()
+    HoverHandler {
+        id: hoverHandler
+        onHoveredChanged: if (hoverHandler.hovered) tooltipBubble.rearm()
+    }
+
+    Tooltip {
+        id: tooltipBubble
+        text: root.tooltip
+        reason: root.effectiveReason
+        active: hoverHandler.hovered || root.activeFocus
+    }
+
+    Keys.onReturnPressed: {
+        tooltipBubble.dismiss()
+        root.activated()
+    }
+    Keys.onSpacePressed: {
+        tooltipBubble.dismiss()
+        root.activated()
+    }
 }

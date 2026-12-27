@@ -85,6 +85,8 @@ pub struct SetupChoice {
     pub path: String,
     pub configuration: String,
     pub label: String,
+    #[serde(default)]
+    pub tooltip: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +94,10 @@ pub struct SetupInput {
     pub label: String,
     pub submit: String,
     pub browse: String,
+    #[serde(default)]
+    pub submit_tooltip: String,
+    #[serde(default)]
+    pub browse_tooltip: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,6 +174,8 @@ pub struct Cleanup {
     pub label: String,
     pub note: String,
     pub choices: Vec<CleanupChoice>,
+    #[serde(default)]
+    pub tooltip: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -311,6 +319,8 @@ pub struct Button {
     pub action: Action,
     pub label: String,
     pub style: ButtonStyle,
+    #[serde(default)]
+    pub tooltip: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -420,6 +430,7 @@ mod tests {
                     action: Action::Check,
                     label: "Check".to_string(),
                     style: ButtonStyle::Normal,
+                    tooltip: String::new(),
                 }],
             },
             relation: Relation::UpToDate,
@@ -464,5 +475,61 @@ mod tests {
             r#"{"kind":"wrong_branch","expected":"main","current":"feature"}"#
         );
         assert_eq!(serde_json::from_str::<Blocker>(&json).unwrap(), blocker);
+    }
+
+    #[test]
+    fn a_status_without_the_tooltip_fields_still_deserializes() {
+        let json = r#"{
+            "schema":1,
+            "version":"0.1.0",
+            "phase":"idle",
+            "popup":"none",
+            "view":{
+                "title":"Up to date",
+                "message":"",
+                "details":[],
+                "progress":null,
+                "buttons":[{"action":"check","label":"Check","style":"normal"}]
+            },
+            "relation":"up_to_date",
+            "running":null,
+            "remote_revision":null,
+            "commits":[],
+            "commits_total":0,
+            "blocker":null,
+            "failure":null,
+            "summary":null,
+            "restart_required":false,
+            "checking":false,
+            "awaiting_password":false,
+            "password_agent":false,
+            "focus":false,
+            "last_check":null,
+            "last_check_error":null,
+            "next_check":null,
+            "snoozed_until":null,
+            "setup":{
+                "choices":[{"path":"/home/me/nixos","configuration":"","label":"/home/me/nixos"}],
+                "input":{"label":"Folder","submit":"Use this folder","browse":"Browse"},
+                "busy":false
+            },
+            "cleanup":{
+                "total":5,
+                "keep":2,
+                "label":"Clean up first",
+                "note":"",
+                "choices":[]
+            },
+            "generations_total":null,
+            "last_cleanup":null
+        }"#;
+        let status: Status = serde_json::from_str(json).unwrap();
+        assert_eq!(status.view.buttons[0].tooltip, "");
+        let setup = status.setup.unwrap();
+        assert_eq!(setup.choices[0].tooltip, "");
+        let input = setup.input.unwrap();
+        assert_eq!(input.submit_tooltip, "");
+        assert_eq!(input.browse_tooltip, "");
+        assert_eq!(status.cleanup.unwrap().tooltip, "");
     }
 }

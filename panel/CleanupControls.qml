@@ -71,6 +71,17 @@ Item {
         Row {
             spacing: theme.spacingSmall
 
+            HoverHandler {
+                id: rowHover
+                onHoveredChanged: if (rowHover.hovered) tooltipBubble.rearm()
+            }
+
+            Tooltip {
+                id: tooltipBubble
+                text: root.cleanup ? (root.cleanup.tooltip || "") : ""
+                active: rowHover.hovered || box.activeFocus
+            }
+
             Rectangle {
                 id: box
                 width: 18
@@ -83,6 +94,7 @@ Item {
 
                 Accessible.role: Accessible.CheckBox
                 Accessible.name: root.cleanup ? root.cleanup.label : ""
+                Accessible.description: root.cleanup ? (root.cleanup.tooltip || "") : ""
                 Accessible.checkable: true
                 Accessible.checked: root.checked
 
@@ -90,13 +102,20 @@ Item {
                     id: checkArea
                     anchors.fill: parent
                     onClicked: {
+                        tooltipBubble.dismiss()
                         box.forceActiveFocus()
                         root.checked = !root.checked
                     }
                 }
 
-                Keys.onReturnPressed: root.checked = !root.checked
-                Keys.onSpacePressed: root.checked = !root.checked
+                Keys.onReturnPressed: {
+                    tooltipBubble.dismiss()
+                    root.checked = !root.checked
+                }
+                Keys.onSpacePressed: {
+                    tooltipBubble.dismiss()
+                    root.checked = !root.checked
+                }
             }
 
             Text {
@@ -129,6 +148,8 @@ Item {
                     name: "Keep fewer generations"
                     icon: "minus"
                     enabled: root.stepIndex() > 0
+                    tooltip: "Keeps one generation fewer, so more can be removed."
+                    unavailableReason: "Unavailable because this is the lowest number you can choose."
                     onActivated: root.step(-1)
                 }
 
@@ -144,6 +165,8 @@ Item {
                     name: "Keep more generations"
                     icon: "plus"
                     enabled: root.stepIndex() < root.choices.length - 1
+                    tooltip: "Keeps one generation more, so fewer may be removed."
+                    unavailableReason: "Unavailable because this is the highest number you can choose."
                     onActivated: root.step(1)
                 }
             }

@@ -117,12 +117,14 @@ PanelWindow {
                 ActionButton {
                     label: "OK"
                     styleName: "primary"
+                    tooltip: "Confirms the action with the password you typed."
                     onActivated: root.submit()
                 }
 
                 ActionButton {
                     label: "Cancel"
                     styleName: "normal"
+                    tooltip: "Cancels the password request. The action is not carried out."
                     onActivated: root.cancel()
                 }
             }

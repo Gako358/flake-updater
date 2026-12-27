@@ -1,5 +1,16 @@
 .pragma library
 
+var shownTooltip = null
+
+function claimTooltip(tooltip) {
+    if (shownTooltip && shownTooltip !== tooltip) shownTooltip.hide()
+    shownTooltip = tooltip
+}
+
+function releaseTooltip(tooltip) {
+    if (shownTooltip === tooltip) shownTooltip = null
+}
+
 function hasAction(buttons, action) {
     if (!buttons) return false
     for (var i = 0; i < buttons.length; i++) {

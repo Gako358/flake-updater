@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use flake_updater_contracts::conditions::Conditions;
 use flake_updater_contracts::config::{Selection, TargetKind};
 use flake_updater_contracts::generations::{Generation, GenerationSet};
@@ -20,6 +22,7 @@ fn info(kind: TargetKind, preset: bool) -> StatusInfo {
         last_check_text: None,
         conditions: Conditions::default(),
         restart_after_install: false,
+        review: true,
     }
 }
 
@@ -27,6 +30,17 @@ fn selection() -> Selection {
     Selection {
         checkout: None,
         remote: Some("https://example.invalid/flake.git".to_string()),
+        branch: "main".to_string(),
+        flake_dir: None,
+        configuration: "host".to_string(),
+        preset: false,
+    }
+}
+
+fn checkout_selection() -> Selection {
+    Selection {
+        checkout: Some(PathBuf::from("/etc/nixos")),
+        remote: None,
         branch: "main".to_string(),
         flake_dir: None,
         configuration: "host".to_string(),
@@ -1380,4 +1394,450 @@ fn a_switch_has_its_own_done_failed_and_rolled_back_texts() {
     };
     let status = flake_updater_view::status(&failed, &status_info);
     assert_eq!(status.view.title, "Switch failed");
+}
+
+#[test]
+fn test_passed_with_restart_required_still_set_shows_plain_close_text() {
+    let state = State {
+        phase: Phase::Done,
+        operation: Some(operation_with_kind(OperationKind::Test)),
+        restart_required: true,
+        tested: Some("tree".to_string()),
+        ..Default::default()
+    };
+    let status_info = info(TargetKind::Nixos, false);
+    let status = flake_updater_view::status(&state, &status_info);
+    assert_eq!(status.view.title, "Test passed");
+    let close = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Close)
+        .unwrap();
+    assert_eq!(close.tooltip, "Closes this window.");
+}
+
+#[test]
+fn retry_tooltip_matches_the_register_for_every_stage() {
+    let password_needed_state = State {
+        phase: Phase::Failed,
+        password_agent: true,
+        failure: Some(Failure {
+            stage: FailureStage::Authorize,
+            message: flake_updater_view::NO_AGENT_REFUSAL.to_string(),
+            log: vec![],
+        }),
+        ..Default::default()
+    };
+    let nixos_info = info(TargetKind::Nixos, false);
+    let status = flake_updater_view::status(&password_needed_state, &nixos_info);
+    let retry = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Retry)
+        .unwrap();
+    assert_eq!(
+        retry.tooltip,
+        "Asks for your password here, then tries again."
+    );
+
+    let no_failure_state = State {
+        phase: Phase::Failed,
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&no_failure_state, &nixos_info);
+    let retry = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Retry)
+        .unwrap();
+    assert_eq!(retry.tooltip, "Tries again.");
+
+    let prepare_build_cases = [
+        (
+            OperationKind::Update,
+            true,
+            TargetKind::Nixos,
+            "Tries to build the update again. Nothing is installed until you confirm.",
+        ),
+        (
+            OperationKind::Update,
+            false,
+            TargetKind::Nixos,
+            "Tries to build and install the update again. Asks for your password before installing.",
+        ),
+        (
+            OperationKind::Update,
+            false,
+            TargetKind::HomeManager,
+            "Tries to build and install the update again.",
+        ),
+        (
+            OperationKind::Test,
+            true,
+            TargetKind::Nixos,
+            "Runs the test again. Nothing is installed.",
+        ),
+        (
+            OperationKind::Switch,
+            false,
+            TargetKind::Nixos,
+            "Tries to build and install your local changes again. Asks for your password before installing.",
+        ),
+        (
+            OperationKind::Switch,
+            false,
+            TargetKind::HomeManager,
+            "Tries to build and install your local changes again.",
+        ),
+    ];
+    for (kind, review, target_kind, expected) in prepare_build_cases {
+        for stage in [FailureStage::Prepare, FailureStage::Build] {
+            let state = State {
+                phase: Phase::Failed,
+                operation: Some(operation_with_kind(kind)),
+                failure: Some(Failure {
+                    stage,
+                    message: "failed".to_string(),
+                    log: vec![],
+                }),
+                ..Default::default()
+            };
+            let mut status_info = info(target_kind, false);
+            status_info.review = review;
+            let status = flake_updater_view::status(&state, &status_info);
+            let retry = status
+                .view
+                .buttons
+                .iter()
+                .find(|button| button.action == Action::Retry)
+                .unwrap();
+            assert_eq!(retry.tooltip, expected);
+        }
+    }
+
+    let at_boot_state = State {
+        phase: Phase::Failed,
+        operation: Some(Operation {
+            at_boot: true,
+            ..operation_with_kind(OperationKind::Update)
+        }),
+        failure: Some(Failure {
+            stage: FailureStage::Authorize,
+            message: "failed".to_string(),
+            log: vec![],
+        }),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&at_boot_state, &nixos_info);
+    let retry = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Retry)
+        .unwrap();
+    assert_eq!(
+        retry.tooltip,
+        "Tries again to install the new version for the next restart. Asks for your password."
+    );
+
+    for (stage, kind, expected) in [
+        (
+            FailureStage::Authorize,
+            TargetKind::Nixos,
+            "Tries to install again and asks for your password.",
+        ),
+        (
+            FailureStage::Activate,
+            TargetKind::HomeManager,
+            "Tries to install again.",
+        ),
+    ] {
+        let state = State {
+            phase: Phase::Failed,
+            operation: Some(operation_with_kind(OperationKind::Update)),
+            failure: Some(Failure {
+                stage,
+                message: "failed".to_string(),
+                log: vec![],
+            }),
+            ..Default::default()
+        };
+        let status_info = info(kind, false);
+        let status = flake_updater_view::status(&state, &status_info);
+        let retry = status
+            .view
+            .buttons
+            .iter()
+            .find(|button| button.action == Action::Retry)
+            .unwrap();
+        assert_eq!(retry.tooltip, expected);
+    }
+
+    for (kind, expected) in [
+        (
+            TargetKind::Nixos,
+            "Tries to restore the previous system again and asks for your password.",
+        ),
+        (
+            TargetKind::HomeManager,
+            "Tries to restore the previous system again.",
+        ),
+    ] {
+        let state = State {
+            phase: Phase::Failed,
+            operation: Some(Operation {
+                roll_back_available: true,
+                ..operation_with_kind(OperationKind::Update)
+            }),
+            failure: Some(Failure {
+                stage: FailureStage::RollBack,
+                message: "failed".to_string(),
+                log: vec![],
+            }),
+            ..Default::default()
+        };
+        let status_info = info(kind, false);
+        let status = flake_updater_view::status(&state, &status_info);
+        let retry = status
+            .view
+            .buttons
+            .iter()
+            .find(|button| button.action == Action::Retry)
+            .unwrap();
+        assert_eq!(retry.tooltip, expected);
+    }
+
+    let clean_cases = [
+        (
+            true,
+            true,
+            TargetKind::Nixos,
+            "Tries the clean-up again and asks for your password. The update is then built, and nothing is installed until you confirm.",
+        ),
+        (
+            true,
+            true,
+            TargetKind::HomeManager,
+            "Tries the clean-up again, then builds the update. Nothing is installed until you confirm.",
+        ),
+        (
+            true,
+            false,
+            TargetKind::Nixos,
+            "Tries the clean-up again, then builds and installs the update. Asks for your password.",
+        ),
+        (
+            true,
+            false,
+            TargetKind::HomeManager,
+            "Tries the clean-up again, then builds and installs the update.",
+        ),
+        (
+            false,
+            true,
+            TargetKind::Nixos,
+            "Tries the clean-up again and asks for your password. This cannot be undone.",
+        ),
+        (
+            false,
+            true,
+            TargetKind::HomeManager,
+            "Tries the clean-up again. This cannot be undone.",
+        ),
+    ];
+    for (then_update, review, kind, expected) in clean_cases {
+        let state = State {
+            phase: Phase::Failed,
+            failure: Some(Failure {
+                stage: FailureStage::Clean,
+                message: "failed".to_string(),
+                log: vec![],
+            }),
+            cleanup_run: Some(CleanupRun {
+                operation_id: "op".to_string(),
+                keep: 2,
+                then_update,
+            }),
+            ..Default::default()
+        };
+        let mut status_info = info(kind, false);
+        status_info.review = review;
+        let status = flake_updater_view::status(&state, &status_info);
+        let retry = status
+            .view
+            .buttons
+            .iter()
+            .find(|button| button.action == Action::Retry)
+            .unwrap();
+        assert_eq!(retry.tooltip, expected);
+    }
+}
+
+fn tooltip_coverage_states(checkout: bool) -> Vec<State> {
+    let selection = if checkout {
+        checkout_selection()
+    } else {
+        selection()
+    };
+    vec![
+        State {
+            phase: Phase::Idle,
+            selection: Some(selection.clone()),
+            relation: Relation::Behind,
+            target: Some(Target {
+                revision: "deadbeef".to_string(),
+                commits: vec![],
+                commits_total: 1,
+            }),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Available,
+            selection: Some(selection.clone()),
+            target: Some(Target {
+                revision: "deadbeef".to_string(),
+                commits: vec![],
+                commits_total: 1,
+            }),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Blocked,
+            selection: Some(selection.clone()),
+            blocker: Some(Blocker::UncommittedChanges {
+                count: 1,
+                files: vec![],
+            }),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Cleaning,
+            progress: Some(Progress {
+                percent: 0,
+                text: "Removing".to_string(),
+            }),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Preparing,
+            progress: Some(Progress {
+                percent: 1,
+                text: "Updating".to_string(),
+            }),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Building,
+            operation: Some(operation_with_kind(OperationKind::Update)),
+            progress: Some(Progress {
+                percent: 50,
+                text: "Building".to_string(),
+            }),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Available,
+            ready: true,
+            selection: Some(selection.clone()),
+            operation: Some(operation_with_kind(OperationKind::Update)),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Activating,
+            ..Default::default()
+        },
+        State {
+            phase: Phase::RollingBack,
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Done,
+            operation: Some(operation_with_kind(OperationKind::Update)),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Failed,
+            operation: Some(operation_with_kind(OperationKind::Update)),
+            failure: Some(Failure {
+                stage: FailureStage::Build,
+                message: "failed".to_string(),
+                log: vec![],
+            }),
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Setup,
+            setup: SetupState {
+                folders: vec!["/home/me/nixos".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Setup,
+            setup: SetupState {
+                error: Some("could not read configuration".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        State {
+            phase: Phase::Setup,
+            setup: SetupState {
+                path: "/home/me/nixos".to_string(),
+                configurations: vec!["host".to_string(), "laptop".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ]
+}
+
+#[test]
+fn every_button_has_a_short_non_empty_tooltip_across_phases_kinds_review_and_checkout() {
+    for kind in [TargetKind::Nixos, TargetKind::HomeManager] {
+        for review in [true, false] {
+            for checkout in [true, false] {
+                for preset in [false, true] {
+                    let mut status_info = info(kind, preset);
+                    status_info.review = review;
+                    for state in tooltip_coverage_states(checkout) {
+                        let status = flake_updater_view::status(&state, &status_info);
+                        for button in &status.view.buttons {
+                            assert!(
+                                !button.tooltip.is_empty(),
+                                "empty tooltip for {:?} in phase {:?} (kind {kind:?}, review {review}, checkout {checkout}, preset {preset})",
+                                button.action,
+                                state.phase
+                            );
+                            let sentences = button.tooltip.matches('.').count();
+                            assert!(
+                                (1..=2).contains(&sentences),
+                                "tooltip for {:?} in phase {:?} has {sentences} sentences: {:?}",
+                                button.action,
+                                state.phase,
+                                button.tooltip
+                            );
+                        }
+                        if let Some(setup) = &status.setup {
+                            for choice in &setup.choices {
+                                assert!(
+                                    !choice.tooltip.is_empty(),
+                                    "empty setup choice tooltip in phase {:?} (kind {kind:?}, preset {preset})",
+                                    state.phase
+                                );
+                            }
+                            if let Some(input) = &setup.input {
+                                assert!(!input.submit_tooltip.is_empty());
+                                assert!(!input.browse_tooltip.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

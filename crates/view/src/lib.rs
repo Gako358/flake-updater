@@ -39,6 +39,13 @@ pub fn status(state: &State, info: &StatusInfo) -> Status {
     {
         view.title = "Checking for updates".to_string();
     }
+    let offers_restart = view
+        .buttons
+        .iter()
+        .any(|button| button.action == Action::Restart);
+    for button in &mut view.buttons {
+        button.tooltip = text::button_tooltip(button.action, state, info, offers_restart);
+    }
     let phase = if state.ready {
         Phase::Ready
     } else {
@@ -94,6 +101,7 @@ fn button(action: Action, label: &str, style: ButtonStyle) -> Button {
         action,
         label: label.to_string(),
         style,
+        tooltip: String::new(),
     }
 }
 
@@ -397,21 +405,13 @@ fn cleaning_view(state: &State) -> View {
     }
 }
 
-fn operation_kind(state: &State) -> OperationKind {
-    state
-        .operation
-        .as_ref()
-        .map(|operation| operation.kind)
-        .unwrap_or_default()
-}
-
 fn updating_view(state: &State, building: bool) -> View {
     let step = state
         .progress
         .as_ref()
         .map(|progress| progress.text.clone())
         .unwrap_or_default();
-    let (title, continues) = match operation_kind(state) {
+    let (title, continues) = match text::operation_kind(state) {
         OperationKind::Test => ("Testing your changes", "test"),
         OperationKind::Switch => ("Switching to your changes", "switch"),
         OperationKind::Update => ("Updating", "update"),
@@ -437,7 +437,7 @@ fn activating_view(state: &State) -> View {
     } else {
         "Switching to the new system"
     };
-    let title = if operation_kind(state) == OperationKind::Switch {
+    let title = if text::operation_kind(state) == OperationKind::Switch {
         "Switching to your changes"
     } else {
         "Updating"
@@ -467,7 +467,7 @@ fn done_view(state: &State) -> View {
         .as_ref()
         .map(|operation| operation.rolled_back)
         .unwrap_or(false);
-    let is_switch = operation_kind(state) == OperationKind::Switch;
+    let is_switch = text::operation_kind(state) == OperationKind::Switch;
 
     if rolled_back {
         if state.restart_required {
@@ -496,7 +496,7 @@ fn done_view(state: &State) -> View {
         };
     }
 
-    if operation_kind(state) == OperationKind::Test {
+    if text::operation_kind(state) == OperationKind::Test {
         let mut details = Vec::new();
         if let Some(local) = &state.local
             && Some(local.tree.as_str()) != state.tested.as_deref()
@@ -578,7 +578,7 @@ fn done_view(state: &State) -> View {
 }
 
 fn failed_view(state: &State) -> View {
-    let default_title = match operation_kind(state) {
+    let default_title = match text::operation_kind(state) {
         OperationKind::Test => "Test failed",
         OperationKind::Switch => "Switch failed",
         OperationKind::Update => "Update failed",
@@ -597,13 +597,7 @@ fn failed_view(state: &State) -> View {
         };
     };
 
-    let password_needed = state.password_agent
-        && matches!(
-            failure.stage,
-            FailureStage::Clean | FailureStage::Authorize | FailureStage::RollBack
-        )
-        && failure.message == text::NO_AGENT_REFUSAL;
-    if password_needed {
+    if text::password_needed(state) {
         return View {
             title: "Password needed".to_string(),
             message: text::PASSWORD_NEEDED_MESSAGE.to_string(),
@@ -693,6 +687,8 @@ fn folder_or_config_choices(setup: &SetupState) -> (Vec<SetupChoice>, Option<Set
                 path: setup.path.clone(),
                 configuration: name.clone(),
                 label: name.clone(),
+                tooltip: "Follows this configuration for updates. Nothing is installed."
+                    .to_string(),
             })
             .collect();
         (choices, None)
@@ -704,12 +700,18 @@ fn folder_or_config_choices(setup: &SetupState) -> (Vec<SetupChoice>, Option<Set
                 path: folder.clone(),
                 configuration: String::new(),
                 label: folder.clone(),
+                tooltip: "Checks this folder and follows it if it is valid. Nothing is installed."
+                    .to_string(),
             })
             .collect();
         let input = Some(SetupInput {
             label: "Folder".to_string(),
             submit: "Use this folder".to_string(),
             browse: "Browse".to_string(),
+            submit_tooltip:
+                "Checks the folder you entered and follows it if it is valid. Nothing is installed."
+                    .to_string(),
+            browse_tooltip: "Opens a window where you can pick a folder.".to_string(),
         });
         (choices, input)
     }
@@ -875,5 +877,8 @@ fn build_cleanup(state: &State, info: &StatusInfo) -> Option<Cleanup> {
         label: "Clean up first".to_string(),
         note: text::cleanup_note(info.kind),
         choices,
+        tooltip:
+            "Removes old generations and unused packages before the update. This cannot be undone."
+                .to_string(),
     })
 }

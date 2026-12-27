@@ -38,6 +38,8 @@ Item {
                 label: modelData.label
                 styleName: "normal"
                 enabled: !root.busy
+                tooltip: modelData.tooltip || ""
+                unavailableReason: root.busy ? "Unavailable while the folder search or check is running." : ""
                 onActivated: root.choose(modelData.path, modelData.configuration)
             }
         }
@@ -86,6 +88,10 @@ Item {
                 label: root.input ? root.input.submit : ""
                 styleName: "primary"
                 enabled: !root.busy && root.typedPath.length > 0
+                tooltip: root.input ? (root.input.submit_tooltip || "") : ""
+                unavailableReason: root.busy
+                    ? "Unavailable while the folder search or check is running."
+                    : (root.typedPath.length === 0 ? "Unavailable until you enter a folder." : "")
                 onActivated: root.choose(root.typedPath, "")
             }
         }

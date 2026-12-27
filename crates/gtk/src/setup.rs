@@ -6,21 +6,44 @@ use std::rc::Rc;
 
 use crate::model;
 
+const SETUP_BUSY_REASON: &str = "Unavailable while the folder search or check is running.";
+
+/// The container plus every (widget, base tooltip text) pair whose tooltip
+/// must gain or lose the busy reason when `set_busy` runs.
+pub struct SetupWidgets {
+    container: gtk::Widget,
+    tooltips: Vec<(gtk::Widget, String)>,
+}
+
+impl SetupWidgets {
+    pub fn container(&self) -> &gtk::Widget {
+        &self.container
+    }
+
+    /// Sets sensitivity and every tooltip.
+    pub fn set_busy(&self, busy: bool) {
+        self.container.set_sensitive(model::controls_enabled(busy));
+        let reason = busy.then_some(SETUP_BUSY_REASON);
+        for (widget, text) in &self.tooltips {
+            widget.set_tooltip_text(model::tooltip_text(text, reason).as_deref());
+        }
+    }
+}
+
 /// The typed folder is the only local state here; everything else comes from `Setup`.
 pub fn build(
     window: &gtk::Window,
     setup: &Setup,
     typed_path: Rc<RefCell<String>>,
     on_choose: impl Fn(String, String) + Clone + 'static,
-) -> gtk::Widget {
+) -> SetupWidgets {
     let view = model::setup_view(setup);
-    let enabled = model::controls_enabled(view.busy);
 
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
-        .sensitive(enabled)
         .build();
+    let mut tooltips: Vec<(gtk::Widget, String)> = Vec::new();
 
     if !view.choices.is_empty() {
         // `ActionRow` only activates on click inside a `ListBox`, which is what
@@ -32,6 +55,7 @@ pub fn build(
                 .use_markup(false)
                 .activatable(true)
                 .build();
+            tooltips.push((row.clone().upcast(), choice.tooltip.clone()));
             let callback = on_choose.clone();
             let path = choice.path.clone();
             let configuration = choice.configuration.clone();
@@ -57,6 +81,7 @@ pub fn build(
         });
 
         let submit = gtk::Button::builder().label(&input.submit).build();
+        tooltips.push((submit.clone().upcast(), input.submit_tooltip.clone()));
         let submit_path = typed_path.clone();
         let submit_callback = on_choose.clone();
         submit.connect_clicked(move |_| {
@@ -65,6 +90,7 @@ pub fn build(
         });
 
         let browse = gtk::Button::builder().label(&input.browse).build();
+        tooltips.push((browse.clone().upcast(), input.browse_tooltip.clone()));
         let browse_entry = entry.clone();
         let browse_window = window.clone();
         browse.connect_clicked(move |_| {
@@ -91,5 +117,10 @@ pub fn build(
         container.append(&actions);
     }
 
-    container.upcast()
+    let widgets = SetupWidgets {
+        container: container.upcast(),
+        tooltips,
+    };
+    widgets.set_busy(view.busy);
+    widgets
 }

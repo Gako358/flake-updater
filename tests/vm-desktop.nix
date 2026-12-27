@@ -470,6 +470,19 @@ nixosTest {
         )
         assert False, f"{panel_windows()}\n{panel_status()}\n{panel_log}"
 
+    def stable_window():
+        # Hyprland can still be re-centering the window while its bar
+        # loads; wait for two consecutive reads to agree.
+        previous = None
+        for _ in range(30):
+            window = panel_windows()[0]
+            current = (window["at"], window["size"])
+            if current == previous:
+                return window
+            previous = current
+            time.sleep(1)
+        assert False, f"window position did not settle: {window}"
+
     # The socket directory can exist slightly before hyprctl can actually
     # connect to it and report a monitor.
     machine.wait_until_succeeds(hyprctl("-j monitors") + ' | grep -q "id.:"', timeout=60)
@@ -513,6 +526,16 @@ nixosTest {
         machine.succeed(run_as("alice", "flake-updater show"))
         wait_for_panel(1)
         machine.screenshot("panel-setup")
+
+        # The sole "Use this folder" button is disabled until a folder is
+        # entered; hover it to see its reason on a second line.
+        window = stable_window()
+        x, y = window["at"]
+        w, h = window["size"]
+        move(x + w / 2, y + h - 86)
+        time.sleep(1.5)
+        machine.screenshot("panel-tooltip-disabled")
+
         machine.succeed(run_as("alice", "flake-updater invoke hide"))
         wait_for_panel(0)
 
@@ -535,6 +558,18 @@ nixosTest {
         assert "Exec=flake-updater show" in desktop_entry, desktop_entry
 
     with subtest("the panel is a centered, movable window with a working close button"):
+        # Wait for a real button before showing the panel: a burst of
+        # daemon signals around setup can otherwise drop the one that
+        # would tell an already-open panel its view just grew.
+        try:
+            machine.wait_until_succeeds(
+                run_as("alice", "flake-updater status --json") + ' | grep -q ".action.:"',
+                timeout=90,
+            )
+        except Exception:
+            _, output = machine.execute(run_as("alice", "flake-updater status --json"))
+            assert False, output
+
         machine.succeed(run_as("alice", "flake-updater show"))
         wait_for_panel(1)
         machine.screenshot("panel-idle")
@@ -560,6 +595,29 @@ nixosTest {
         left, top, right, bottom = monitor["reserved"]
         assert abs((x + w / 2) - (left + monitor["width"] - right) / 2) <= 2, (window, monitor)
         assert abs((y + h / 2) - (top + monitor["height"] - bottom) / 2) <= 2, (window, monitor)
+
+        before_tooltip = stable_window()
+        tx, ty = before_tooltip["at"]
+        move(tx + w - 72, ty + 32)
+        time.sleep(1.5)
+        machine.screenshot("panel-tooltip")
+        after_tooltip = panel_windows()[0]
+        assert (
+            after_tooltip["at"] == before_tooltip["at"]
+            and after_tooltip["size"] == before_tooltip["size"]
+        ), (before_tooltip, after_tooltip)
+
+        # Inside the window but on no button, so the window keeps
+        # keyboard focus for the following Tab.
+        move(x + 60, y + 30)
+        machine.send_key("tab")
+        time.sleep(1.5)
+        machine.screenshot("panel-tooltip-focus")
+
+        _, panel_log = machine.execute(
+            run_as("alice", "journalctl --user -u flake-updater-panel.service --no-pager -n 200 2>&1")
+        )
+        assert "Tooltip.qml" not in panel_log, panel_log
 
         move(x + 60, y + 30)
         button(True)

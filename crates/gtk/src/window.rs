@@ -7,6 +7,12 @@ use std::rc::Rc;
 use crate::client::Client;
 use crate::model::{self, ActionGroups, ButtonAction, CleanupSelection, DisplayAction};
 
+const HISTORY_TOOLTIP: &str = "Shows up to 50 recent updates, switches and roll backs.";
+const HISTORY_SHORTCUT: &str = "Shortcut: Ctrl+H";
+const LATER_MENU_TOOLTIP: &str = "Lets you choose when to be asked again. Nothing is installed.";
+const MINUS_TOOLTIP: &str = "Keeps one generation fewer, so more can be removed.";
+const PLUS_TOOLTIP: &str = "Keeps one generation more, so fewer may be removed.";
+
 struct Inner {
     app: adw::Application,
     window: adw::ApplicationWindow,
@@ -27,7 +33,7 @@ struct Inner {
     details_label: RefCell<Option<gtk::Label>>,
     progress_bar: RefCell<Option<gtk::ProgressBar>>,
     cleanup_choice_label: RefCell<Option<gtk::Label>>,
-    setup_container: RefCell<Option<gtk::Widget>>,
+    setup_container: RefCell<Option<crate::setup::SetupWidgets>>,
 }
 
 #[derive(Clone)]
@@ -55,8 +61,10 @@ impl Ui {
         let header = adw::HeaderBar::new();
         let history_button = gtk::Button::builder()
             .icon_name("document-open-recent-symbolic")
-            .tooltip_text("History (Ctrl+H)")
             .build();
+        history_button.set_tooltip_text(
+            model::tooltip_text(HISTORY_TOOLTIP, Some(HISTORY_SHORTCUT)).as_deref(),
+        );
         history_button.update_property(&[gtk::accessible::Property::Label("History")]);
         header.pack_end(&history_button);
         let toolbar = adw::ToolbarView::new();
@@ -415,9 +423,9 @@ impl Ui {
         }
 
         if let Some(setup) = &status.setup {
-            let setup_widget = self.build_setup(setup);
-            root.append(&setup_widget);
-            *self.0.setup_container.borrow_mut() = Some(setup_widget);
+            let setup_widgets = self.build_setup(setup);
+            root.append(setup_widgets.container());
+            *self.0.setup_container.borrow_mut() = Some(setup_widgets);
         }
 
         if let Some(cleanup) = &status.cleanup {
@@ -474,14 +482,17 @@ impl Ui {
         // `busy` is not part of `Structure`, since it changes on its own (a
         // search finishing) without the choices or the buttons changing, and
         // rebuilding just for that would cost the typed path its focus.
-        if let (Some(widget), Some(setup)) =
+        if let (Some(widgets), Some(setup)) =
             (self.0.setup_container.borrow().as_ref(), &status.setup)
         {
-            widget.set_sensitive(model::controls_enabled(setup.busy));
+            widgets.set_busy(setup.busy);
         }
     }
 
-    fn build_setup(&self, setup: &flake_updater_contracts::status::Setup) -> gtk::Widget {
+    fn build_setup(
+        &self,
+        setup: &flake_updater_contracts::status::Setup,
+    ) -> crate::setup::SetupWidgets {
         let typed_path = self.0.setup_path.clone();
         let ui = self.clone();
         let on_choose = move |path: String, configuration: String| {
@@ -507,6 +518,7 @@ impl Ui {
             .label(&cleanup.label)
             .active(state.checked)
             .build();
+        check.set_tooltip_text(model::tooltip_text(&cleanup.tooltip, None).as_deref());
         let ui = self.clone();
         let cleanup_owned = cleanup.clone();
         check.connect_toggled(move |button| {
@@ -538,15 +550,15 @@ impl Ui {
                 .build();
             let minus = gtk::Button::builder()
                 .icon_name("list-remove-symbolic")
-                .tooltip_text("Keep fewer generations")
                 .build();
+            minus.set_tooltip_text(model::tooltip_text(MINUS_TOOLTIP, None).as_deref());
             minus.update_property(&[gtk::accessible::Property::Label("Keep fewer generations")]);
             let label = gtk::Label::new(Some(&text));
             *self.0.cleanup_choice_label.borrow_mut() = Some(label.clone());
             let plus = gtk::Button::builder()
                 .icon_name("list-add-symbolic")
-                .tooltip_text("Keep more generations")
                 .build();
+            plus.set_tooltip_text(model::tooltip_text(PLUS_TOOLTIP, None).as_deref());
             plus.update_property(&[gtk::accessible::Property::Label("Keep more generations")]);
 
             let minus_ui = self.clone();
@@ -686,6 +698,7 @@ impl Ui {
 
     fn make_button(&self, display: &DisplayAction) -> gtk::Button {
         let button = gtk::Button::builder().label(&display.label).build();
+        button.set_tooltip_text(model::tooltip_text(&display.tooltip, None).as_deref());
         match display.style {
             ButtonStyle::Primary => button.add_css_class("suggested-action"),
             ButtonStyle::Destructive => {
@@ -710,6 +723,7 @@ impl Ui {
                 .label(&display.label)
                 .has_frame(false)
                 .build();
+            item.set_tooltip_text(model::tooltip_text(&display.tooltip, None).as_deref());
             let ui = self.clone();
             let action = display.action.clone();
             let popover_ref = popover.clone();
@@ -719,10 +733,12 @@ impl Ui {
             });
             popover_box.append(&item);
         }
-        gtk::MenuButton::builder()
+        let menu_button = gtk::MenuButton::builder()
             .label("Later")
             .popover(&popover)
-            .build()
+            .build();
+        menu_button.set_tooltip_text(model::tooltip_text(LATER_MENU_TOOLTIP, None).as_deref());
+        menu_button
     }
 
     fn activate(&self, action: ButtonAction) {

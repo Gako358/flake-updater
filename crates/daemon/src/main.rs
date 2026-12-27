@@ -404,6 +404,7 @@ fn status_info(
         last_check_text: state.last_check.map(flake_updater_desktop::local_time),
         conditions,
         restart_after_install: restart_after_install(config, state, paths),
+        review: config.review_updates,
     }
 }
 

@@ -208,6 +208,7 @@ pub struct DisplayAction {
     pub action: ButtonAction,
     pub label: String,
     pub style: ButtonStyle,
+    pub tooltip: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -242,6 +243,7 @@ pub fn group_actions(buttons: &[Button], phase: Phase, has_summary: bool) -> Act
             action: ButtonAction::Daemon(button.action),
             label: button.label.clone(),
             style: button.style,
+            tooltip: button.tooltip.clone(),
         };
         if groups.primary.is_none() && button.style == ButtonStyle::Primary {
             groups.primary = Some(display);
@@ -264,6 +266,7 @@ pub fn group_actions(buttons: &[Button], phase: Phase, has_summary: bool) -> Act
             action: ButtonAction::ShowSummary,
             label: "Show summary".to_string(),
             style: ButtonStyle::Normal,
+            tooltip: "Shows or hides the details of this change.".to_string(),
         });
     }
     groups
@@ -498,17 +501,17 @@ pub fn step_keep(choices: &[CleanupChoice], current: u32, delta: i32) -> u32 {
 
 #[derive(Debug, Clone, PartialEq)]
 struct GroupsShape {
-    primary: Option<(ButtonAction, ButtonStyle)>,
-    main: Vec<(ButtonAction, ButtonStyle)>,
-    later: Vec<(ButtonAction, ButtonStyle)>,
-    local: Vec<(ButtonAction, ButtonStyle)>,
-    footer: Vec<(ButtonAction, ButtonStyle)>,
+    primary: Option<(ButtonAction, ButtonStyle, String)>,
+    main: Vec<(ButtonAction, ButtonStyle, String)>,
+    later: Vec<(ButtonAction, ButtonStyle, String)>,
+    local: Vec<(ButtonAction, ButtonStyle, String)>,
+    footer: Vec<(ButtonAction, ButtonStyle, String)>,
 }
 
-fn group_shape(items: &[DisplayAction]) -> Vec<(ButtonAction, ButtonStyle)> {
+fn group_shape(items: &[DisplayAction]) -> Vec<(ButtonAction, ButtonStyle, String)> {
     items
         .iter()
-        .map(|item| (item.action.clone(), item.style))
+        .map(|item| (item.action.clone(), item.style, item.tooltip.clone()))
         .collect()
 }
 
@@ -517,7 +520,7 @@ fn groups_shape(groups: &ActionGroups) -> GroupsShape {
         primary: groups
             .primary
             .as_ref()
-            .map(|item| (item.action.clone(), item.style)),
+            .map(|item| (item.action.clone(), item.style, item.tooltip.clone())),
         main: group_shape(&groups.main),
         later: group_shape(&groups.later),
         local: group_shape(&groups.local),
@@ -610,6 +613,17 @@ pub fn controls_enabled(busy: bool) -> bool {
     !busy
 }
 
+/// None when text is empty; otherwise text, or "text\nreason".
+pub fn tooltip_text(text: &str, unavailable: Option<&str>) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    Some(match unavailable {
+        Some(reason) => format!("{text}\n{reason}"),
+        None => text.to_string(),
+    })
+}
+
 pub fn normalize_path(input: &str) -> String {
     input.trim().to_string()
 }
@@ -643,6 +657,7 @@ mod tests {
             label: "Clean up first".to_string(),
             note: "Also deletes unused packages from the Nix store. This cannot be undone."
                 .to_string(),
+            tooltip: String::new(),
             choices: choices
                 .iter()
                 .map(|&(keep, remove)| CleanupChoice {
@@ -726,6 +741,7 @@ mod tests {
             action,
             label: label.to_string(),
             style: ButtonStyle::Normal,
+            tooltip: String::new(),
         }
     }
 
@@ -734,6 +750,7 @@ mod tests {
             action,
             label: label.to_string(),
             style: ButtonStyle::Primary,
+            tooltip: String::new(),
         }
     }
 
@@ -744,6 +761,7 @@ mod tests {
                 path: "/home/user/dotfiles".to_string(),
                 configuration: "laptop".to_string(),
                 label: "dotfiles".to_string(),
+                tooltip: String::new(),
             }],
             input: None,
             busy: true,
@@ -758,6 +776,28 @@ mod tests {
     fn controls_are_disabled_while_busy() {
         assert!(controls_enabled(false));
         assert!(!controls_enabled(true));
+    }
+
+    #[test]
+    fn tooltip_text_is_none_for_empty_text() {
+        assert_eq!(tooltip_text("", None), None);
+        assert_eq!(tooltip_text("", Some("Unavailable now.")), None);
+    }
+
+    #[test]
+    fn tooltip_text_returns_the_text_alone_without_a_reason() {
+        assert_eq!(
+            tooltip_text("Does the thing.", None),
+            Some("Does the thing.".to_string())
+        );
+    }
+
+    #[test]
+    fn tooltip_text_appends_the_reason_on_a_second_line() {
+        assert_eq!(
+            tooltip_text("Does the thing.", Some("Unavailable now.")),
+            Some("Does the thing.\nUnavailable now.".to_string())
+        );
     }
 
     #[test]
@@ -857,6 +897,7 @@ mod tests {
                 path: "/home/user".to_string(),
                 configuration: "laptop".to_string(),
                 label: "home".to_string(),
+                tooltip: String::new(),
             }],
             input: None,
             busy: false,
@@ -1109,6 +1150,10 @@ mod tests {
         let with = group_actions(&buttons, Phase::Done, true);
         assert_eq!(with.main.len(), 2);
         assert_eq!(with.main[1].action, ButtonAction::ShowSummary);
+        assert_eq!(
+            with.main[1].tooltip,
+            "Shows or hides the details of this change."
+        );
 
         let ready = group_actions(&buttons, Phase::Ready, true);
         assert_eq!(ready.main.len(), 1);
@@ -1362,6 +1407,18 @@ mod tests {
     }
 
     #[test]
+    fn structure_changes_when_only_a_button_tooltip_differs() {
+        let mut a = base_status(Phase::Blocked);
+        a.view.buttons = vec![button(Action::Retry, "Check again")];
+        let mut b = a.clone();
+        b.view.buttons[0].tooltip = "A different tooltip.".to_string();
+        assert_ne!(
+            structure(&a, false, &no_selection()),
+            structure(&b, false, &no_selection())
+        );
+    }
+
+    #[test]
     fn structure_is_equal_across_a_tone_change() {
         let mut password_needed = base_status(Phase::Failed);
         password_needed.view.title = "Password needed".to_string();
@@ -1381,6 +1438,7 @@ mod tests {
             path: "/home/user/dotfiles".to_string(),
             configuration: "laptop".to_string(),
             label: "dotfiles".to_string(),
+            tooltip: String::new(),
         };
         let mut found = base_status(Phase::Setup);
         found.setup = Some(Setup {
@@ -1389,6 +1447,8 @@ mod tests {
                 label: "Folder".to_string(),
                 submit: "Use this folder".to_string(),
                 browse: "Browse".to_string(),
+                submit_tooltip: String::new(),
+                browse_tooltip: String::new(),
             }),
             busy: false,
         });
@@ -1400,6 +1460,8 @@ mod tests {
             label: "~/typed/path".to_string(),
             submit: "Use this folder".to_string(),
             browse: "Browse".to_string(),
+            submit_tooltip: String::new(),
+            browse_tooltip: String::new(),
         });
         assert_eq!(before, structure(&typed, false, &no_selection()));
 
@@ -1420,6 +1482,8 @@ mod tests {
             label: "Folder".to_string(),
             submit: "Use this folder".to_string(),
             browse: "Browse".to_string(),
+            submit_tooltip: String::new(),
+            browse_tooltip: String::new(),
         });
         let mut searching = base_status(Phase::Setup);
         searching.setup = Some(Setup {

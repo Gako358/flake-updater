@@ -1,10 +1,14 @@
+use std::path::PathBuf;
+
 use flake_updater_contracts::conditions::Conditions;
 use flake_updater_contracts::config::{Selection, TargetKind};
 use flake_updater_contracts::generations::{Generation, GenerationSet};
 use flake_updater_contracts::state::{
     LocalChanges, Operation, OperationKind, State, StatusInfo, Target,
 };
-use flake_updater_contracts::status::{Action, ButtonStyle, Failure, FailureStage, Phase, Summary};
+use flake_updater_contracts::status::{
+    Action, ButtonStyle, Failure, FailureStage, Phase, Relation, Summary,
+};
 
 fn info(kind: TargetKind, preset: bool) -> StatusInfo {
     StatusInfo {
@@ -16,6 +20,7 @@ fn info(kind: TargetKind, preset: bool) -> StatusInfo {
         last_check_text: None,
         conditions: Conditions::default(),
         restart_after_install: false,
+        review: true,
     }
 }
 
@@ -27,6 +32,27 @@ fn selection() -> Selection {
         flake_dir: None,
         configuration: "host".to_string(),
         preset: false,
+    }
+}
+
+fn checkout_selection() -> Selection {
+    Selection {
+        checkout: Some(PathBuf::from("/etc/nixos")),
+        remote: None,
+        branch: "main".to_string(),
+        flake_dir: None,
+        configuration: "host".to_string(),
+        preset: false,
+    }
+}
+
+fn idle_behind_state(selection: Selection) -> State {
+    State {
+        phase: Phase::Idle,
+        selection: Some(selection),
+        relation: Relation::Behind,
+        target: Some(target()),
+        ..Default::default()
     }
 }
 
@@ -596,4 +622,260 @@ fn roll_back_is_absent_after_a_finished_roll_back_even_with_an_offer() {
             .iter()
             .any(|button| button.action == Action::RollBack)
     );
+}
+
+#[test]
+fn update_tooltip_matches_the_register_for_review_and_checkout_combinations() {
+    let cases = [
+        (
+            true,
+            false,
+            TargetKind::Nixos,
+            "Builds the new version so you can review it. Nothing is installed until you confirm.",
+        ),
+        (
+            true,
+            false,
+            TargetKind::HomeManager,
+            "Builds the new version so you can review it. Nothing is installed until you confirm.",
+        ),
+        (
+            true,
+            true,
+            TargetKind::Nixos,
+            "Brings your checkout up to date and builds the new version. Nothing is installed until you confirm.",
+        ),
+        (
+            true,
+            true,
+            TargetKind::HomeManager,
+            "Brings your checkout up to date and builds the new version. Nothing is installed until you confirm.",
+        ),
+        (
+            false,
+            false,
+            TargetKind::Nixos,
+            "Builds and installs the new version. Asks for your password before installing.",
+        ),
+        (
+            false,
+            false,
+            TargetKind::HomeManager,
+            "Builds and installs the new version.",
+        ),
+        (
+            false,
+            true,
+            TargetKind::Nixos,
+            "Brings your checkout up to date, then builds and installs the new version. Asks for your password before installing.",
+        ),
+        (
+            false,
+            true,
+            TargetKind::HomeManager,
+            "Brings your checkout up to date, then builds and installs the new version.",
+        ),
+    ];
+    for (review, checkout, kind, expected) in cases {
+        let selection = if checkout {
+            checkout_selection()
+        } else {
+            selection()
+        };
+        let state = idle_behind_state(selection);
+        let mut status_info = info(kind, false);
+        status_info.review = review;
+        let status = flake_updater_view::status(&state, &status_info);
+        let update = status
+            .view
+            .buttons
+            .iter()
+            .find(|button| button.action == Action::Update)
+            .expect("update button expected");
+        assert_eq!(update.tooltip, expected);
+    }
+}
+
+#[test]
+fn install_tooltip_mentions_restart_only_when_required() {
+    let mut status_info = info(TargetKind::Nixos, false);
+    status_info.restart_after_install = true;
+    let status = flake_updater_view::status(&ready_state(), &status_info);
+    let install = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Install)
+        .unwrap();
+    assert_eq!(
+        install.tooltip,
+        "Installs the new version and asks for your password. A restart is needed to finish."
+    );
+
+    status_info.restart_after_install = false;
+    let status = flake_updater_view::status(&ready_state(), &status_info);
+    let install = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Install)
+        .unwrap();
+    assert_eq!(
+        install.tooltip,
+        "Installs the new version and asks for your password."
+    );
+
+    let status_info = info(TargetKind::HomeManager, false);
+    let status = flake_updater_view::status(&ready_state(), &status_info);
+    let install = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Install)
+        .unwrap();
+    assert_eq!(install.tooltip, "Installs the new version now.");
+}
+
+#[test]
+fn roll_back_tooltip_distinguishes_update_and_switch_kinds() {
+    let cases = [
+        (
+            OperationKind::Update,
+            TargetKind::Nixos,
+            "Restores the previous system and asks for your password. The undone update is not offered again.",
+        ),
+        (
+            OperationKind::Update,
+            TargetKind::HomeManager,
+            "Restores the previous system right away. The undone update is not offered again.",
+        ),
+        (
+            OperationKind::Switch,
+            TargetKind::Nixos,
+            "Restores the previous system and asks for your password.",
+        ),
+        (
+            OperationKind::Switch,
+            TargetKind::HomeManager,
+            "Restores the previous system right away.",
+        ),
+    ];
+    for (kind, target_kind, expected) in cases {
+        let state = State {
+            phase: Phase::Done,
+            operation: Some(update_operation()),
+            rollback: Some(Operation {
+                kind,
+                ..rollback_offer()
+            }),
+            ..Default::default()
+        };
+        let status_info = info(target_kind, false);
+        let status = flake_updater_view::status(&state, &status_info);
+        let roll_back = status
+            .view
+            .buttons
+            .iter()
+            .find(|button| button.action == Action::RollBack)
+            .unwrap();
+        assert_eq!(roll_back.tooltip, expected);
+    }
+}
+
+#[test]
+fn failed_roll_back_tooltip_uses_operation_kind_not_rollback_kind() {
+    let cases = [
+        (
+            OperationKind::Update,
+            OperationKind::Switch,
+            TargetKind::Nixos,
+            "Restores the previous system and asks for your password. The undone update is not offered again.",
+        ),
+        (
+            OperationKind::Update,
+            OperationKind::Switch,
+            TargetKind::HomeManager,
+            "Restores the previous system right away. The undone update is not offered again.",
+        ),
+        (
+            OperationKind::Switch,
+            OperationKind::Update,
+            TargetKind::Nixos,
+            "Restores the previous system and asks for your password.",
+        ),
+        (
+            OperationKind::Switch,
+            OperationKind::Update,
+            TargetKind::HomeManager,
+            "Restores the previous system right away.",
+        ),
+    ];
+    for (operation_kind, rollback_kind, target_kind, expected) in cases {
+        let state = State {
+            phase: Phase::Failed,
+            operation: Some(Operation {
+                kind: operation_kind,
+                roll_back_available: true,
+                ..update_operation()
+            }),
+            rollback: Some(Operation {
+                kind: rollback_kind,
+                ..rollback_offer()
+            }),
+            failure: Some(Failure {
+                stage: FailureStage::Authorize,
+                message: "failed".to_string(),
+                log: vec![],
+            }),
+            ..Default::default()
+        };
+        let status_info = info(target_kind, false);
+        let status = flake_updater_view::status(&state, &status_info);
+        let roll_back = status
+            .view
+            .buttons
+            .iter()
+            .find(|button| button.action == Action::RollBack)
+            .unwrap();
+        assert_eq!(roll_back.tooltip, expected);
+    }
+}
+
+#[test]
+fn close_tooltip_mentions_restarting_only_when_restart_is_offered() {
+    let with_restart = State {
+        phase: Phase::Done,
+        operation: Some(Operation {
+            rolled_back: true,
+            ..update_operation()
+        }),
+        restart_required: true,
+        ..Default::default()
+    };
+    let status_info = info(TargetKind::Nixos, false);
+    let status = flake_updater_view::status(&with_restart, &status_info);
+    let close = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Close)
+        .unwrap();
+    assert_eq!(
+        close.tooltip,
+        "Closes this window without restarting. You can restart yourself at any time."
+    );
+
+    let without_restart = State {
+        phase: Phase::Done,
+        operation: Some(update_operation()),
+        ..Default::default()
+    };
+    let status = flake_updater_view::status(&without_restart, &status_info);
+    let close = status
+        .view
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Close)
+        .unwrap();
+    assert_eq!(close.tooltip, "Closes this window.");
 }

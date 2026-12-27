@@ -143,6 +143,7 @@ mod tests {
             action,
             label: String::new(),
             style: ButtonStyle::Normal,
+            tooltip: String::new(),
         }
     }
 

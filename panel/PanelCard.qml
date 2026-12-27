@@ -99,6 +99,7 @@ Rectangle {
                 anchors.right: parent.right
                 name: "Close"
                 icon: "cross"
+                tooltip: "Closes this window. A running update continues."
                 onActivated: root.invoke("hide")
             }
 
@@ -111,6 +112,9 @@ Rectangle {
                 anchors.rightMargin: 4
                 name: root.page === "history" ? "Back" : "History"
                 icon: root.page === "history" ? "back" : "history"
+                tooltip: root.page === "history"
+                    ? "Returns to the update page."
+                    : "Shows up to 50 recent updates, switches and roll backs."
                 onActivated: {
                     if (root.page === "history") {
                         root.page = "main"

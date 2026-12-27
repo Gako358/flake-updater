@@ -1,6 +1,6 @@
 use flake_updater_contracts::config::TargetKind;
-use flake_updater_contracts::state::LocalChanges;
-use flake_updater_contracts::status::{Blocker, CleanupResult};
+use flake_updater_contracts::state::{LocalChanges, OperationKind, State, StatusInfo};
+use flake_updater_contracts::status::{Action, Blocker, CleanupResult, FailureStage, Phase};
 
 pub const NO_AGENT_REFUSAL: &str = "No password dialog is available in this session. Start a polkit authentication agent and try again.";
 pub const PASSWORD_NEEDED_MESSAGE: &str =
@@ -126,5 +126,277 @@ pub fn cleanup_note(kind: TargetKind) -> String {
     match kind {
         TargetKind::Nixos => format!("{base} You will be asked for your password twice."),
         TargetKind::HomeManager => base.to_string(),
+    }
+}
+
+pub fn password_needed(state: &State) -> bool {
+    state.failure.as_ref().is_some_and(|failure| {
+        state.password_agent
+            && matches!(
+                failure.stage,
+                FailureStage::Clean | FailureStage::Authorize | FailureStage::RollBack
+            )
+            && failure.message == NO_AGENT_REFUSAL
+    })
+}
+
+fn has_checkout(state: &State) -> bool {
+    state
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.checkout.is_some())
+}
+
+pub(crate) fn operation_kind(state: &State) -> OperationKind {
+    state
+        .operation
+        .as_ref()
+        .map(|operation| operation.kind)
+        .unwrap_or_default()
+}
+
+fn roll_back_kind(state: &State) -> OperationKind {
+    if state.phase == Phase::Failed {
+        operation_kind(state)
+    } else {
+        state
+            .rollback
+            .as_ref()
+            .map(|operation| operation.kind)
+            .unwrap_or_default()
+    }
+}
+
+fn retry_tooltip(state: &State, info: &StatusInfo) -> String {
+    if password_needed(state) {
+        return "Asks for your password here, then tries again.".to_string();
+    }
+    let Some(failure) = state.failure.as_ref() else {
+        return "Tries again.".to_string();
+    };
+    match failure.stage {
+        FailureStage::Prepare | FailureStage::Build => match operation_kind(state) {
+            OperationKind::Test => "Runs the test again. Nothing is installed.".to_string(),
+            OperationKind::Update if info.review => {
+                "Tries to build the update again. Nothing is installed until you confirm."
+                    .to_string()
+            }
+            OperationKind::Update => match info.kind {
+                TargetKind::Nixos => {
+                    "Tries to build and install the update again. Asks for your password before installing."
+                        .to_string()
+                }
+                TargetKind::HomeManager => {
+                    "Tries to build and install the update again.".to_string()
+                }
+            },
+            OperationKind::Switch => match info.kind {
+                TargetKind::Nixos => {
+                    "Tries to build and install your local changes again. Asks for your password before installing."
+                        .to_string()
+                }
+                TargetKind::HomeManager => {
+                    "Tries to build and install your local changes again.".to_string()
+                }
+            },
+        },
+        FailureStage::Authorize | FailureStage::Activate => {
+            let at_boot = state
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.at_boot);
+            if at_boot {
+                "Tries again to install the new version for the next restart. Asks for your password."
+                    .to_string()
+            } else {
+                match info.kind {
+                    TargetKind::Nixos => {
+                        "Tries to install again and asks for your password.".to_string()
+                    }
+                    TargetKind::HomeManager => "Tries to install again.".to_string(),
+                }
+            }
+        }
+        FailureStage::RollBack => match info.kind {
+            TargetKind::Nixos => {
+                "Tries to restore the previous system again and asks for your password."
+                    .to_string()
+            }
+            TargetKind::HomeManager => "Tries to restore the previous system again.".to_string(),
+        },
+        FailureStage::Clean => {
+            let then_update = state
+                .cleanup_run
+                .as_ref()
+                .is_some_and(|run| run.then_update);
+            match (then_update, info.review, info.kind) {
+                (true, true, TargetKind::Nixos) => {
+                    "Tries the clean-up again and asks for your password. The update is then built, and nothing is installed until you confirm."
+                        .to_string()
+                }
+                (true, true, TargetKind::HomeManager) => {
+                    "Tries the clean-up again, then builds the update. Nothing is installed until you confirm."
+                        .to_string()
+                }
+                (true, false, TargetKind::Nixos) => {
+                    "Tries the clean-up again, then builds and installs the update. Asks for your password."
+                        .to_string()
+                }
+                (true, false, TargetKind::HomeManager) => {
+                    "Tries the clean-up again, then builds and installs the update.".to_string()
+                }
+                (false, _, TargetKind::Nixos) => {
+                    "Tries the clean-up again and asks for your password. This cannot be undone."
+                        .to_string()
+                }
+                (false, _, TargetKind::HomeManager) => {
+                    "Tries the clean-up again. This cannot be undone.".to_string()
+                }
+            }
+        }
+    }
+}
+
+/// `offers_restart` is true when the same view has an `Action::Restart`
+/// button.
+pub fn button_tooltip(
+    action: Action,
+    state: &State,
+    info: &StatusInfo,
+    offers_restart: bool,
+) -> String {
+    match action {
+        Action::Check => match state.phase {
+            Phase::Blocked => {
+                "Checks your checkout and the remote again. Nothing is installed.".to_string()
+            }
+            Phase::Setup if info.preset => {
+                "Reads your configuration again, then looks for updates. Nothing is installed."
+                    .to_string()
+            }
+            _ => "Looks for new commits on the remote now. Nothing is installed.".to_string(),
+        },
+        Action::Update => match (info.review, has_checkout(state)) {
+            (true, false) => {
+                "Builds the new version so you can review it. Nothing is installed until you confirm."
+                    .to_string()
+            }
+            (true, true) => {
+                "Brings your checkout up to date and builds the new version. Nothing is installed until you confirm."
+                    .to_string()
+            }
+            (false, false) => match info.kind {
+                TargetKind::Nixos => {
+                    "Builds and installs the new version. Asks for your password before installing."
+                        .to_string()
+                }
+                TargetKind::HomeManager => "Builds and installs the new version.".to_string(),
+            },
+            (false, true) => match info.kind {
+                TargetKind::Nixos => {
+                    "Brings your checkout up to date, then builds and installs the new version. Asks for your password before installing."
+                        .to_string()
+                }
+                TargetKind::HomeManager => {
+                    "Brings your checkout up to date, then builds and installs the new version."
+                        .to_string()
+                }
+            },
+        },
+        Action::Install => match info.kind {
+            TargetKind::Nixos if info.restart_after_install => {
+                "Installs the new version and asks for your password. A restart is needed to finish."
+                    .to_string()
+            }
+            TargetKind::Nixos => "Installs the new version and asks for your password.".to_string(),
+            TargetKind::HomeManager => "Installs the new version now.".to_string(),
+        },
+        Action::InstallAtBoot => {
+            "Installs the new version for the next restart and asks for your password. The running system is not changed."
+                .to_string()
+        }
+        Action::Later1h => {
+            "Closes this window and asks again in 1 hour. Nothing is installed.".to_string()
+        }
+        Action::Later4h => {
+            "Closes this window and asks again in 4 hours. Nothing is installed.".to_string()
+        }
+        Action::LaterTomorrow => {
+            "Closes this window and asks again tomorrow at 09:00. Nothing is installed."
+                .to_string()
+        }
+        Action::Test => "Runs the flake checks and builds your local changes. Nothing is installed.".to_string(),
+        Action::Switch => match info.kind {
+            TargetKind::Nixos => {
+                "Builds your local changes and installs them without a review. Asks for your password."
+                    .to_string()
+            }
+            TargetKind::HomeManager => {
+                "Builds your local changes and installs them without a review.".to_string()
+            }
+        },
+        Action::Cancel => {
+            if operation_kind(state) == OperationKind::Test {
+                "Stops the test. Nothing is installed.".to_string()
+            } else {
+                "Stops the build. Nothing is installed.".to_string()
+            }
+        }
+        Action::Setup => {
+            if state.phase == Phase::Setup {
+                "Searches for folders again so you can choose another one.".to_string()
+            } else {
+                "Lets you choose another folder. The current one is kept until you do."
+                    .to_string()
+            }
+        }
+        Action::Hide => {
+            if info.preset {
+                "Closes this window.".to_string()
+            } else {
+                "Closes this window. You can finish the setup later.".to_string()
+            }
+        }
+        Action::Restart => "Restarts the computer right away. Save your work first.".to_string(),
+        Action::Close => {
+            if offers_restart {
+                "Closes this window without restarting. You can restart yourself at any time."
+                    .to_string()
+            } else {
+                "Closes this window.".to_string()
+            }
+        }
+        Action::RollBack => match (roll_back_kind(state), info.kind) {
+            (OperationKind::Update, TargetKind::Nixos) => {
+                "Restores the previous system and asks for your password. The undone update is not offered again."
+                    .to_string()
+            }
+            (OperationKind::Update, TargetKind::HomeManager) => {
+                "Restores the previous system right away. The undone update is not offered again."
+                    .to_string()
+            }
+            (_, TargetKind::Nixos) => {
+                "Restores the previous system and asks for your password.".to_string()
+            }
+            (_, TargetKind::HomeManager) => "Restores the previous system right away.".to_string(),
+        },
+        Action::SkipClean => {
+            if info.review {
+                "Skips the clean-up and builds the update. Nothing is installed until you confirm."
+                    .to_string()
+            } else {
+                match info.kind {
+                    TargetKind::Nixos => {
+                        "Skips the clean-up, then builds and installs the update. Asks for your password."
+                            .to_string()
+                    }
+                    TargetKind::HomeManager => {
+                        "Skips the clean-up, then builds and installs the update.".to_string()
+                    }
+                }
+            }
+        }
+        Action::Retry => retry_tooltip(state, info),
+        Action::Show | Action::Clean(_) | Action::UpdateClean(_) => String::new(),
     }
 }

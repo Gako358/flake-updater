@@ -327,6 +327,7 @@ pub struct StatusInfo {
     pub last_check_text: Option<String>,
     pub conditions: Conditions,
     pub restart_after_install: bool,
+    pub review: bool,
 }
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ Column {
 
     readonly property var groups: Logic.groups(root.buttonsModel, root.phase)
     readonly property var mainButtons: root.showSummaryButton
-        ? root.groups.main.concat([{ label: "Show summary", action: "__show_summary__", style: "normal" }])
+        ? root.groups.main.concat([{ label: "Show summary", action: "__show_summary__", style: "normal", tooltip: "Shows or hides the details of this change." }])
         : root.groups.main
 
     ActionButton {
@@ -36,6 +36,7 @@ Column {
         width: root.width
         label: root.groups.primary ? root.groups.primary.label : ""
         styleName: "primary"
+        tooltip: root.groups.primary ? (root.groups.primary.tooltip || "") : ""
         onActivated: root.activated(root.groups.primary.action)
     }
 
@@ -84,6 +85,7 @@ Column {
                 width: root.mainTwoPerRow ? (root.width - theme.spacingSmall) / 2 : root.width
                 label: modelData.label
                 styleName: modelData.style || "normal"
+                tooltip: modelData.tooltip || ""
                 onActivated: modelData.action === "__show_summary__"
                     ? root.summaryToggled()
                     : root.activated(modelData.action)
@@ -116,6 +118,7 @@ Column {
                     width: (laterButton.parent.width - (root.groups.later.length - 1) * theme.spacingSmall) / root.groups.later.length
                     label: modelData.label
                     styleName: "normal"
+                    tooltip: modelData.tooltip || ""
                     onActivated: root.activated(modelData.action)
                 }
             }
@@ -147,6 +150,7 @@ Column {
                     width: (localButton.parent.width - (root.groups.local.length - 1) * theme.spacingSmall) / root.groups.local.length
                     label: modelData.label
                     styleName: "normal"
+                    tooltip: modelData.tooltip || ""
                     onActivated: root.activated(modelData.action)
                 }
             }
@@ -164,6 +168,7 @@ Column {
                 required property var modelData
                 label: modelData.label
                 styleName: "quiet"
+                tooltip: modelData.tooltip || ""
                 onActivated: root.activated(modelData.action)
             }
         }
