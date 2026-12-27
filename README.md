@@ -2,6 +2,17 @@
 
 A NixOS and Home Manager module that checks when your flake repository is ahead of the running system and offers to update now or later.
 
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/images/update.png" alt="Hyprland panel showing that the system is up to date, with Check now and Roll back buttons"></td>
+    <td width="50%" valign="top"><img src="docs/images/check.png" alt="Hyprland panel showing an untested local change, with Test changes and Switch to changes buttons"></td>
+  </tr>
+  <tr>
+    <td align="center">System up to date</td>
+    <td align="center">Local changes to test or switch to</td>
+  </tr>
+</table>
+
 ## What it does
 
 The daemon runs shortly after login and then every 4 hours (configurable). When the remote branch has commits your system lacks, a popup appears asking whether to update now, in 1 hour, in 4 hours, or tomorrow at 09:00. If you choose to update, the flake is fast-forwarded (if you have a local checkout), built, and switched to. During building, progress is shown live. When done, a summary displays the packages changed, size change, commits included, and any services that failed. If the kernel changed, you can restart now or later.
