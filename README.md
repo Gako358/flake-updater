@@ -35,7 +35,7 @@ Other tools that remove generations follow their own rules. If you use `nh clean
 
 ## Desktops
 
-On Hyprland, you get a bundled panel with a minimal theme. On GNOME, COSMIC and other desktops, you get a GTK app. The app shows the same popups, buttons and progress. The choice is automatic based on the running desktop, or set with the `settings.ui` option (see below).
+On Hyprland, you get a bundled panel with a minimal theme. The panel's colours can be changed with `settings.theme` (see [Panel theme](#panel-theme)). On GNOME, COSMIC and other desktops, you get a GTK app. The app shows the same popups, buttons and progress. The choice is automatic based on the running desktop, or set with the `settings.ui` option (see below).
 
 The panel is a separate process and does not interfere with your own Quickshell shell, if you run one. Setting `ui = "gtk"` leaves out the Quickshell dependency.
 
@@ -117,6 +117,8 @@ services.flake-updater.settings = {
 };
 ```
 
+To set the panel colours, see [Panel theme](#panel-theme).
+
 `branch` and `configuration` are both optional even with `checkout` or `remote` set: the remote's default branch is used otherwise, and `configuration` defaults to the host name on NixOS, or to `user@host` falling back to `user` on Home Manager. For Home Manager, setting `configuration` also lets the daemon start without fetching or evaluating the flake.
 
 If you are upgrading from an older version and had saved a folder whose configuration name differs from your host name, set `settings.configuration` to that name: the saved choice itself is dropped by the upgrade.
@@ -161,6 +163,7 @@ services.flake-updater.settings.intervalMinutes = 5 to 10080 [default: 240]
 services.flake-updater.settings.keepGenerations = 2 to 99 [default: 3]
 services.flake-updater.settings.reviewUpdates = true or false [default: true]
 services.flake-updater.settings.ui = "auto" or "gtk" or "panel" [default: "auto"]
+services.flake-updater.settings.theme.<name> = "#rrggbb" or null [default: null (the built-in colour)]
 ```
 
 The `users` list specifies which users can update. If empty, all members of the `wheel` group can. The daemon starts at the next login for those users.
@@ -177,6 +180,62 @@ services.flake-updater.revision = "git hash" or null [default: null, or the flak
 The `revision` is what the running generation was built from. It is written to `$out/flake-updater-revision` by `home.extraBuilderCommands` when not null. The default comes from the flake's `self.rev` or `self.dirtyRev` if available.
 
 Both modules detect the flake revision from `self` or `inputs.self`. You do not need to set the option.
+
+### Panel theme
+
+The bundled panel reads colours from `services.flake-updater.settings.theme`. Both NixOS and Home Manager use the same option names and defaults. Here is the full example:
+
+```nix
+services.flake-updater = {
+  enable = true;
+  settings.checkout = "/home/alice/dotfiles";
+  settings.theme = {
+    cardBackground = "#1e1e2e";
+    accentPrimary = "#89b4fa";
+    textOnAccent = "#11111b";
+  };
+};
+```
+
+Only the colours you set change. The rest keep their built-in defaults. Values must be written as `#rrggbb`. An unknown colour name stops the rebuild, and so does a wrong value unless `ui = "gtk"`, where the theme is not used.
+
+The theme applies to the panel only, on any desktop where the panel runs. With `ui = "auto"`, the panel runs on Hyprland; with `ui = "panel"`, it runs on any desktop. The GTK app follows the desktop's own theme and ignores the option, whether it runs on Hyprland with `ui = "gtk"` or on other desktops.
+
+New colours show the next time the popup opens. A popup that is already open keeps the old colours.
+
+| Colour | Default | Use |
+|--------|---------|-----|
+| `background` | `#16181d` | Inside of the folder and password fields |
+| `cardBackground` | `#1e2127` | Background of the panel and the password prompt |
+| `surface` | `#272b33` | Background of the summary list and tooltips |
+| `border` | `#3b414d` | Border of the panel and the password prompt, progress bar track |
+| `inputBorder` | `#7a8294` | Border of input fields, the checkbox and tooltips |
+| `textPrimary` | `#f0f2f5` | Main text, normal button labels, icon buttons |
+| `textSecondary` | `#aab1bf` | Details, section labels, quiet button labels |
+| `textOnAccent` | `#ffffff` | Label on primary and destructive buttons |
+| `accentPrimary` | `#2f6fe0` | Primary button, ticked checkbox, progress bar fill |
+| `accentHover` | `#2a63c9` | Primary button under the pointer |
+| `accentPressed` | `#2456b0` | Primary button while pressed |
+| `accentNormal` | `#353b47` | Normal button |
+| `controlHover` | `#424957` | Normal, quiet and icon buttons under the pointer |
+| `controlPressed` | `#2c313b` | Normal, quiet and icon buttons while pressed |
+| `accentDestructive` | `#c23b3b` | Destructive button (not shown today) |
+| `destructiveHover` | `#ad3434` | Destructive button, hovered or pressed (not shown today) |
+| `accentText` | `#8ab4ff` | Icon in informational and busy badges |
+| `focusOutline` | `#8ab4ff` | Keyboard focus outline |
+| `successText` | `#6fd39b` | Icon in success badges |
+| `warningText` | `#f5c362` | Warning lines and the warning badge icon |
+| `errorText` | `#ff9a94` | Error text, failed services, the error badge icon |
+| `accentTint` | `#2a3344` | Background of informational and busy badges |
+| `successTint` | `#26352f` | Background of success badges |
+| `warningTint` | `#3a3529` | Background of warning badges |
+| `errorTint` | `#3a3033` | Background of error badges |
+
+Shades are not calculated: set `accentHover` and `accentPressed` together with `accentPrimary`, and `textOnAccent` when the accent is light.
+
+For a light theme, change the text colours together with `background`, `cardBackground`, `surface`, `accentNormal`, `controlHover`, `controlPressed` and the four tints.
+
+Keep `accentPrimary` different from `cardBackground` and `border`, or a ticked checkbox and the progress bar cannot be seen.
 
 ## Using it
 

@@ -215,6 +215,9 @@ nixosTest {
     }
     // lib.optionalAttrs (desktop == "cosmic") {
       settings.checkout = "/home/alice/dotfiles";
+    }
+    // lib.optionalAttrs (desktop == "hyprland") {
+      settings.theme.cardBackground = "#123456";
     };
   };
 
@@ -440,6 +443,8 @@ nixosTest {
   + lib.optionalString (desktop == "hyprland") ''
     import time
     import json
+    import tempfile
+    from pathlib import Path
 
     # The compositor may not have created its instance directory and IPC
     # socket yet this early, before the window subtest's own waits.
@@ -517,6 +522,15 @@ nixosTest {
         button(True)
         button(False)
 
+    def screen_pixel(x, y):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "screen.ppm"
+            machine.send_monitor_command(f"screendump {path}")
+            magic, size, depth, data = path.read_bytes().split(b"\n", 3)
+        assert (magic, depth) == (b"P6", b"255"), (magic, size, depth)
+        offset = 3 * (y * int(size.split()[0]) + x)
+        return data[offset : offset + 3].hex()
+
     with subtest("the panel unit starts while the popup is held, without UWSM"):
         machine.wait_until_succeeds(
             run_as("alice", "systemctl --user is-active flake-updater-panel.service")
@@ -532,6 +546,9 @@ nixosTest {
         window = stable_window()
         x, y = window["at"]
         w, h = window["size"]
+        color = screen_pixel(x + 10, y + h // 2)
+        assert color == "123456", color
+
         move(x + w / 2, y + h - 86)
         time.sleep(1.5)
         machine.screenshot("panel-tooltip-disabled")

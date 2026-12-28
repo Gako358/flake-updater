@@ -31,7 +31,7 @@ Item {
     readonly property color pressedColor: isPrimary ? theme.accentPressed
         : isDestructive ? theme.destructiveHover
         : theme.controlPressed
-    readonly property color labelColor: (isPrimary || isDestructive) ? "#ffffff"
+    readonly property color labelColor: (isPrimary || isDestructive) ? theme.textOnAccent
         : isQuiet ? theme.textSecondary
         : theme.textPrimary
 

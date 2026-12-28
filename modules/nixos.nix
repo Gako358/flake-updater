@@ -8,6 +8,7 @@
 let
   cfg = config.services.flake-updater;
   system = pkgs.stdenv.hostPlatform.system;
+  theme = import ./theme.nix { inherit lib; };
 
   args = config._module.args // config._module.specialArgs;
   flakes = lib.filter lib.isAttrs [
@@ -125,6 +126,8 @@ in
         default = "auto";
         description = "Which interface to use. \"auto\" detects the desktop at runtime.";
       };
+
+      theme = theme.options;
     };
   };
 
@@ -193,7 +196,10 @@ in
         flake-updater-panel = lib.mkIf (cfg.settings.ui != "gtk") {
           restartIfChanged = false;
           path = [ cfg.package ];
-          environment.QT_QUICK_BACKEND = "software";
+          environment = {
+            QT_QUICK_BACKEND = "software";
+          }
+          // theme.environment cfg.settings.theme;
           serviceConfig = {
             ExecStart = "${cfg.panelPackage}/bin/flake-updater-panel";
             Restart = "on-failure";

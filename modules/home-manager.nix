@@ -8,6 +8,7 @@
 let
   cfg = config.services.flake-updater;
   system = pkgs.stdenv.hostPlatform.system;
+  theme = import ./theme.nix { inherit lib; };
 
   args = config._module.args // config._module.specialArgs;
   flakes = lib.filter lib.isAttrs [
@@ -132,6 +133,8 @@ in
         default = "auto";
         description = "Which interface to use. \"auto\" detects the desktop at runtime.";
       };
+
+      theme = theme.options;
     };
   };
 
@@ -169,7 +172,10 @@ in
         Environment = [
           "PATH=${daemonPath}"
           "QT_QUICK_BACKEND=software"
-        ];
+        ]
+        ++ lib.mapAttrsToList (name: value: builtins.toJSON "${name}=${value}") (
+          theme.environment cfg.settings.theme
+        );
         ExecStart = "${cfg.panelPackage}/bin/flake-updater-panel";
         Restart = "on-failure";
         RestartSec = 2;

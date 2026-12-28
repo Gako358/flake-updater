@@ -40,6 +40,24 @@ let
     expect "${label}: assertions" (lib.all (a: a.assertion) cfg.assertions)
     && expect "${label}: warnings" (cfg.warnings == [ ]);
 
+  fails = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+
+  # Force only the panel environment, not the whole system configuration.
+  panelEnv = cfg: cfg.systemd.user.services.flake-updater-panel.environment;
+
+  themeColors = lib.concatMap (
+    line:
+    let
+      match = builtins.match " *readonly property color ([A-Za-z]+): .*" line;
+    in
+    if match == null then [ ] else match
+  ) (lib.splitString "\n" (builtins.readFile ../panel/Theme.qml));
+
+  themeJson = builtins.toJSON {
+    cardBackground = "#123456";
+    textOnAccent = "#ABCDEF";
+  };
+
   # Case: enable = true alone.
   enableOnlyCfg = (evalNixos { modules = [ { services.flake-updater.enable = true; } ]; }).config;
   caseEnableOnly =
@@ -202,6 +220,88 @@ let
       }
     );
 
+  # Case: a theme is set.
+  themeCfg =
+    (evalNixos {
+      modules = [
+        {
+          services.flake-updater = {
+            enable = true;
+            settings.theme = {
+              cardBackground = "#123456";
+              textOnAccent = "#ABCDEF";
+            };
+          };
+        }
+      ];
+    }).config;
+  caseTheme =
+    checkClean "theme" themeCfg
+    && expect "theme: panel environment variable" (
+      (panelEnv themeCfg).FLAKE_UPDATER_PANEL_THEME == themeJson
+    )
+    && expect "theme: unit text" (
+      lib.hasInfix (builtins.toJSON "FLAKE_UPDATER_PANEL_THEME=${themeJson}")
+        themeCfg.systemd.user.units."flake-updater-panel.service".text
+    )
+    && expect "theme: config file unchanged" (
+      readJSON themeCfg.environment.etc."flake-updater/config.json".source
+      == readJSON enableOnlyCfg.environment.etc."flake-updater/config.json".source
+    );
+
+  caseNoTheme = expect "no theme: panel environment variable absent" (
+    !(lib.hasAttr "FLAKE_UPDATER_PANEL_THEME" (panelEnv enableOnlyCfg))
+  );
+
+  # Case: ui = "gtk" with a valid theme still has no panel unit.
+  themeGtkCfg =
+    (evalNixos {
+      modules = [
+        {
+          services.flake-updater = {
+            enable = true;
+            settings = {
+              ui = "gtk";
+              theme.cardBackground = "#123456";
+            };
+          };
+        }
+      ];
+    }).config;
+  caseThemeGtk = expect "theme with ui=gtk: no panel unit" (
+    !(lib.hasAttr "flake-updater-panel" themeGtkCfg.systemd.user.services)
+  );
+
+  themeConfig =
+    module: (evalNixos { modules = [ module ]; }).config.services.flake-updater.settings.theme;
+
+  caseThemeRejectsBadValues =
+    expect "theme: rejects #12345" (
+      fails (themeConfig {
+        services.flake-updater.settings.theme.cardBackground = "#12345";
+      })
+    )
+    && expect "theme: rejects #12345678" (
+      fails (themeConfig {
+        services.flake-updater.settings.theme.cardBackground = "#12345678";
+      })
+    )
+    && expect "theme: rejects 123456 without #" (
+      fails (themeConfig {
+        services.flake-updater.settings.theme.cardBackground = "123456";
+      })
+    )
+    && expect "theme: rejects an unknown name" (
+      fails (themeConfig {
+        services.flake-updater.settings.theme.acentPrimary = "#89b4fa";
+      })
+    );
+
+  caseThemeNamesMatchPanel = expect "theme: option names equal panel/Theme.qml property names" (
+    lib.sort lib.lessThan themeColors
+    == lib.sort lib.lessThan (lib.attrNames enableOnlyCfg.services.flake-updater.settings.theme)
+  );
+
   nixosOk =
     caseEnableOnly
     && caseCheckoutOnly
@@ -210,7 +310,12 @@ let
     && caseRevisionFromModuleArgs
     && caseRevisionFromNone
     && caseUserValueWins
-    && caseAllOptionsSet;
+    && caseAllOptionsSet
+    && caseTheme
+    && caseNoTheme
+    && caseThemeGtk
+    && caseThemeRejectsBadValues
+    && caseThemeNamesMatchPanel;
 
   freeformOption = lib.mkOption {
     type = lib.types.submodule { freeformType = lib.types.attrsOf lib.types.anything; };
@@ -260,7 +365,15 @@ let
         review_updates = true;
       }
     )
-    && expect "home enable-only: no revision" (homeEnableCfg.services.flake-updater.revision == null);
+    && expect "home enable-only: no revision" (homeEnableCfg.services.flake-updater.revision == null)
+    && expect "home enable-only: panel environment has exactly two entries" (
+      let
+        panelEnvironment = homeEnableCfg.systemd.user.services.flake-updater-panel.Service.Environment;
+      in
+      lib.length panelEnvironment == 2
+      && lib.hasPrefix "PATH=" (lib.head panelEnvironment)
+      && lib.elemAt panelEnvironment 1 == "QT_QUICK_BACKEND=software"
+    );
 
   homeRevisionCfg =
     (evalHome {
@@ -300,7 +413,62 @@ let
     }
   );
 
-  homeOk = caseHomeEnableOnly && caseHomeCheckoutOnly && caseHomeRevision;
+  # Case: a theme is set.
+  homeThemeCfg =
+    (evalHome {
+      modules = [
+        {
+          services.flake-updater = {
+            enable = true;
+            settings.theme = {
+              cardBackground = "#123456";
+              textOnAccent = "#ABCDEF";
+            };
+          };
+        }
+      ];
+    }).config;
+  caseHomeTheme =
+    expect "home theme: panel environment ends with the theme entry" (
+      lib.last homeThemeCfg.systemd.user.services.flake-updater-panel.Service.Environment
+      == builtins.toJSON "FLAKE_UPDATER_PANEL_THEME=${themeJson}"
+    )
+    && expect "home theme: config file unchanged" (
+      readJSON homeThemeCfg.xdg.configFile."flake-updater/config.json".source
+      == readJSON homeEnableCfg.xdg.configFile."flake-updater/config.json".source
+    );
+
+  homeThemeConfig =
+    module: (evalHome { modules = [ module ]; }).config.services.flake-updater.settings.theme;
+
+  caseHomeThemeRejectsBadValues =
+    expect "home theme: rejects #12345" (
+      fails (homeThemeConfig {
+        services.flake-updater.settings.theme.cardBackground = "#12345";
+      })
+    )
+    && expect "home theme: rejects #12345678" (
+      fails (homeThemeConfig {
+        services.flake-updater.settings.theme.cardBackground = "#12345678";
+      })
+    )
+    && expect "home theme: rejects 123456 without #" (
+      fails (homeThemeConfig {
+        services.flake-updater.settings.theme.cardBackground = "123456";
+      })
+    )
+    && expect "home theme: rejects an unknown name" (
+      fails (homeThemeConfig {
+        services.flake-updater.settings.theme.acentPrimary = "#89b4fa";
+      })
+    );
+
+  homeOk =
+    caseHomeEnableOnly
+    && caseHomeCheckoutOnly
+    && caseHomeRevision
+    && caseHomeTheme
+    && caseHomeThemeRejectsBadValues;
 in
 {
   nixosModuleTest =
